@@ -1305,12 +1305,23 @@
           </button>
           <button
             type="button"
+            onclick="adminCopyFirebaseShareLink()"
+            class="px-3.5 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/55 text-emerald-200 font-black text-xs transition"
+          >
+            🔗 複製含金鑰的學生分享網址
+          </button>
+          <button
+            type="button"
             onclick="adminDisconnectFirebase()"
             class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-bold text-xs transition"
           >
             🟡 切回單機模式
           </button>
         </div>
+
+        <p class="text-[11px] text-slate-400">
+          💡 提示：「複製含金鑰的學生分享網址」會將目前的 Firebase 設定金鑰與上方所選房間一併編碼進連結，學生開啟連結後無需手動輸入金鑰即可自動連線並進入該實驗室。
+        </p>
 
         <!-- 資料庫完全清空危險操作區 -->
         <div class="pt-3 border-t border-slate-800/90 space-y-2.5">
@@ -2124,22 +2135,39 @@
         if (!raw) return fallback;
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== "object") return fallback;
-        if (!parsed[DEFAULT_ROOM_CODE]) {
-          parsed[DEFAULT_ROOM_CODE] = fallback[DEFAULT_ROOM_CODE];
+        const cleaned = {};
+        let removedInvalid = false;
+        Object.keys(parsed).forEach((key) => {
+          const item = parsed[key];
+          const cleanCode = String(item?.code || key || "").trim();
+          const cleanName = String(item?.name || "").trim();
+          if (!cleanCode || !cleanName) {
+            removedInvalid = true;
+            return;
+          }
+          cleaned[cleanCode] = {
+            ...item,
+            code: cleanCode,
+            name: cleanName,
+            users: Array.isArray(item.users) ? item.users : []
+          };
+        });
+        if (!cleaned[DEFAULT_ROOM_CODE]) {
+          cleaned[DEFAULT_ROOM_CODE] = fallback[DEFAULT_ROOM_CODE];
+          removedInvalid = true;
         }
-        return parsed;
+        if (removedInvalid) {
+          safeSetStorage(STORAGE_ROOMS_MAP_KEY, JSON.stringify(cleaned));
+        }
+        return cleaned;
       } catch (e) {
         return fallback;
       }
     }
 
-    function saveLocalRoomsMap() {
-      safeSetStorage(STORAGE_ROOMS_MAP_KEY, JSON.stringify(localRoomsMap));
-    }
-
-    function loadLocalProfilesMap() {
+    function loadLocalProfilesMap(storageKey) {
       try {
-        const raw = safeGetStorage(STORAGE_SOLO_SCORES_KEY);
+        const raw = safeGetStorage(storageKey);
         if (!raw) return {};
         const parsed = JSON.parse(raw);
         return parsed && typeof parsed === "object" ? parsed : {};
@@ -2148,56 +2176,43 @@
       }
     }
 
-    function saveLocalProfilesMap() {
-      safeSetStorage(STORAGE_SOLO_SCORES_KEY, JSON.stringify(localSoloProfilesMap));
-    }
-
-    function loadLocalKahootProfilesMap() {
-      try {
-        const raw = safeGetStorage(STORAGE_KAHOOT_SCORES_KEY);
-        if (!raw) return {};
-        const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === "object" ? parsed : {};
-      } catch (e) {
-        return {};
-      }
-    }
-
-    function saveLocalKahootProfilesMap() {
-      safeSetStorage(STORAGE_KAHOOT_SCORES_KEY, JSON.stringify(localKahootProfilesMap));
-    }
-
-    // ==================== 全域狀態變數 ====================
-    let localRoomsMap = loadLocalRoomsMap();
-    let cloudRoomsMap = {};
-    let localSoloProfilesMap = loadLocalProfilesMap();
-    let cloudSoloProfilesMap = {};
-    let localKahootProfilesMap = loadLocalKahootProfilesMap();
-    let cloudKahootProfilesMap = {};
-
+    // ==================== 全域應用程式狀態 ====================
     let currentUsername = "";
     let isIdentityLocked = false;
     let currentRoomCode = DEFAULT_ROOM_CODE;
 
-    let lbMode = "solo";
-    let lbScope = "room";
+    let localRoomsMap = loadLocalRoomsMap();
+    let cloudRoomsMap = {};
 
-    let isAdminAuthenticated = false;
-    let adminSelectedRoomCode = DEFAULT_ROOM_CODE;
-    let adminPendingDeleteRoomCode = null;
-    let adminScoreTab = "solo";
+    let localSoloScoresMap = loadLocalProfilesMap(STORAGE_SOLO_SCORES_KEY);
+    let cloudSoloScoresMap = {};
 
+    let localKahootScoresMap = loadLocalProfilesMap(STORAGE_KAHOOT_SCORES_KEY);
+    let cloudKahootScoresMap = {};
+
+    let leaderboardMode = "solo"; // 'solo' | 'kahoot'
+    let leaderboardScope = "room"; // 'room' | 'global'
+
+    // Firebase 雲端連線實例與監聽器
+    let fbApp = null;
     let db = null;
     let isCloudConnected = false;
-    let activeAppId = "default-app-id";
-    let connectedProjectId = "";
+    let activeAppId = typeof __app_id !== "undefined" ? __app_id : "yangming-electro-core";
     let customFbStatusMessage = "";
     let unsubscribeRooms = null;
     let unsubscribeSoloScores = null;
     let unsubscribeKahootScores = null;
-    let unsubscribeKahoot = null;
+    let unsubscribeKahootSession = null;
 
-    const soloState = {
+    // 管理者狀態
+    let isAdminAuthenticated = false;
+    let adminSelectedRoomCode = DEFAULT_ROOM_CODE;
+    let adminScoreTab = "solo";
+    let adminPendingDeleteRoomCode = null;
+
+    // 單人遊戲狀態
+    let soloState = {
+      active: false,
       mode: "standard",
       questions: [],
       currentIndex: 0,
@@ -2207,33 +2222,65 @@
       correctCount: 0,
       selectedAnode: null,
       selectedCathode: null,
-      isAnswered: false,
-      isPausedForStageIntro: false,
-      lastShownStageKey: "",
-      timeLimit: 20,
+      answered: false,
       timeLeft: 20,
-      timerInterval: null,
-      wrongHistory: []
+      timerId: null,
+      pausedForStage: false,
+      lastShownStage: null,
+      wrongItems: []
     };
 
-    const kahootState = {
-      isHostAuthenticated: false,
-      selectedQuestionCount: 8,
-      selectedDuration: 20,
-      selectedAnode: null,
-      selectedCathode: null,
-      hasSubmittedCurrent: false,
-      timerInterval: null,
-      session: null
-    };
+    // Kahoot 競技場狀態
+    let kahootSession = null;
+    let isKahootHostVerified = false;
+    let kahootConfigCount = 8;
+    let kahootConfigDuration = 20;
+    let kahootSelectedAnode = null;
+    let kahootSelectedCathode = null;
+    let kahootHasSubmittedCurrent = false;
+    let kahootTimerId = null;
+
+    // Canvas 動畫狀態
+    let labBubbles = [];
+    let labDepositThickness = 0;
+
+    function saveLocalRoomsMap() {
+      safeSetStorage(STORAGE_ROOMS_MAP_KEY, JSON.stringify(localRoomsMap));
+    }
+
+    function saveLocalSoloScoresMap() {
+      safeSetStorage(STORAGE_SOLO_SCORES_KEY, JSON.stringify(localSoloScoresMap));
+    }
+
+    function saveLocalKahootScoresMap() {
+      safeSetStorage(STORAGE_KAHOOT_SCORES_KEY, JSON.stringify(localKahootScoresMap));
+    }
 
     function getMergedRoomsMap() {
-      const merged = { ...localRoomsMap };
-      Object.keys(cloudRoomsMap).forEach((code) => {
-        merged[code] = {
-          ...(merged[code] || {}),
-          ...cloudRoomsMap[code],
-          code
+      const merged = {};
+      Object.keys(localRoomsMap).forEach((key) => {
+        const item = localRoomsMap[key];
+        const cleanCode = String(item?.code || key || "").trim();
+        const cleanName = String(item?.name || "").trim();
+        if (!cleanCode || !cleanName) return;
+        merged[cleanCode] = {
+          ...item,
+          code: cleanCode,
+          name: cleanName,
+          users: Array.isArray(item.users) ? item.users : []
+        };
+      });
+      Object.keys(cloudRoomsMap).forEach((key) => {
+        const item = cloudRoomsMap[key];
+        const cleanCode = String(item?.code || key || "").trim();
+        const cleanName = String(item?.name || "").trim();
+        if (!cleanCode || !cleanName) return;
+        merged[cleanCode] = {
+          ...(merged[cleanCode] || {}),
+          ...item,
+          code: cleanCode,
+          name: cleanName,
+          users: Array.isArray(item.users) ? item.users : (merged[cleanCode]?.users || [])
         };
       });
       if (!merged[DEFAULT_ROOM_CODE]) {
@@ -2246,49 +2293,90 @@
       return merged;
     }
 
-    function getMergedSoloProfilesMap() {
-      return { ...localSoloProfilesMap, ...cloudSoloProfilesMap };
-    }
+    async function purgeInvalidRooms() {
+      let localChanged = false;
+      Object.keys(localRoomsMap).forEach((key) => {
+        const item = localRoomsMap[key];
+        const cleanCode = String(item?.code || key || "").trim();
+        const cleanName = String(item?.name || "").trim();
+        if (!cleanCode || !cleanName) {
+          delete localRoomsMap[key];
+          localChanged = true;
+        }
+      });
+      if (!localRoomsMap[DEFAULT_ROOM_CODE]) {
+        localRoomsMap[DEFAULT_ROOM_CODE] = {
+          code: DEFAULT_ROOM_CODE,
+          name: DEFAULT_ROOM_NAME,
+          users: []
+        };
+        localChanged = true;
+      }
+      if (localChanged) {
+        saveLocalRoomsMap();
+      }
 
-    function getMergedKahootProfilesMap() {
-      return { ...localKahootProfilesMap, ...cloudKahootProfilesMap };
+      const invalidCloudDocIds = [];
+      Object.keys(cloudRoomsMap).forEach((key) => {
+        const item = cloudRoomsMap[key];
+        const cleanCode = String(item?.code || key || "").trim();
+        const cleanName = String(item?.name || "").trim();
+        if (!cleanCode || !cleanName) {
+          invalidCloudDocIds.push(key);
+          delete cloudRoomsMap[key];
+        }
+      });
+
+      if (isCloudConnected && db && invalidCloudDocIds.length > 0) {
+        for (const badId of invalidCloudDocIds) {
+          try {
+            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, badId));
+          } catch (e) {}
+        }
+      }
     }
 
     function getRoomDisplayName(code) {
       const rooms = getMergedRoomsMap();
-      return rooms[code]?.name || (code === DEFAULT_ROOM_CODE ? DEFAULT_ROOM_NAME : `實驗室 (${code})`);
+      if (rooms[code] && rooms[code].name) return rooms[code].name;
+      return code === DEFAULT_ROOM_CODE ? DEFAULT_ROOM_NAME : `班級實驗室 (${code})`;
     }
 
-    function showToast(msg, icon = "ℹ️") {
+    function showToast(text, icon = "ℹ️") {
       const toast = document.getElementById("global-toast");
-      const textEl = document.getElementById("global-toast-text");
       const iconEl = document.getElementById("global-toast-icon");
-      if (!toast || !textEl || !iconEl) return;
-      iconEl.textContent = icon;
-      textEl.textContent = msg;
+      const textEl = document.getElementById("global-toast-text");
+      if (!toast || !textEl) return;
+      if (iconEl) iconEl.textContent = icon;
+      textEl.textContent = text;
       toast.classList.remove("hidden");
-      clearTimeout(toast._timer);
-      toast._timer = setTimeout(() => {
+      clearTimeout(toast._hideTimer);
+      toast._hideTimer = setTimeout(() => {
         toast.classList.add("hidden");
       }, 3200);
     }
 
-    function updateCloudStatusBadge(connected, labelText) {
-      isCloudConnected = Boolean(connected);
-      const dot = document.getElementById("cloud-status-dot");
-      const label = document.getElementById("cloud-status-label");
-      if (dot) {
-        dot.className = connected
-          ? "w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
-          : "w-2 h-2 rounded-full bg-amber-400";
-      }
-      if (label) {
-        label.textContent = labelText || (connected ? "雲端已連線" : "單機模式");
-        label.className = connected ? "text-emerald-300" : "text-slate-300";
+    function switchMainScreen(screenId) {
+      ["screen-home", "screen-game", "screen-result", "screen-kahoot"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+          if (id === screenId) el.classList.remove("hidden");
+          else el.classList.add("hidden");
+        }
+      });
+
+      const soloActions = document.getElementById("nav-solo-actions");
+      const adminBtn = document.getElementById("nav-admin-btn");
+      if (screenId === "screen-game") {
+        if (soloActions) soloActions.classList.remove("hidden");
+        if (adminBtn) adminBtn.classList.add("hidden");
+      } else {
+        if (soloActions) soloActions.classList.add("hidden");
+        if (adminBtn) adminBtn.classList.remove("hidden");
       }
     }
 
-    // ==================== 身分與房間管理 ====================
+    // ==================== 1. 身分設定鎖定與房間連線 ====================
     function restoreIdentityAndRoomFromStorage() {
       const params = new URLSearchParams(window.location.search);
       const urlRoom = (params.get("room") || "").trim().toUpperCase();
@@ -2296,14 +2384,6 @@
 
       if (urlRoom) {
         currentRoomCode = urlRoom;
-        if (!localRoomsMap[urlRoom]) {
-          localRoomsMap[urlRoom] = {
-            code: urlRoom,
-            name: `班級實驗室 (${urlRoom})`,
-            users: []
-          };
-          saveLocalRoomsMap();
-        }
         safeSetStorage(STORAGE_ROOM_KEY, urlRoom);
       } else if (savedRoom) {
         currentRoomCode = savedRoom;
@@ -2312,7 +2392,7 @@
       }
 
       const savedUser = (safeGetStorage(STORAGE_USER_KEY) || "").trim();
-      const savedLocked = safeGetStorage(STORAGE_USER_LOCKED_KEY) === "1";
+      const savedLocked = safeGetStorage(STORAGE_USER_LOCKED_KEY) === "true";
       if (savedUser && savedLocked) {
         currentUsername = savedUser;
         isIdentityLocked = true;
@@ -2331,7 +2411,6 @@
       const inputRow = document.getElementById("identity-input-row");
       const lockedBox = document.getElementById("identity-locked-box");
       const lockedName = document.getElementById("identity-locked-name");
-      const helperText = document.getElementById("identity-helper-text");
 
       if (isIdentityLocked && currentUsername) {
         if (navBadge) {
@@ -2341,15 +2420,12 @@
         if (navText) navText.textContent = currentUsername;
 
         if (lockPill) {
+          lockPill.textContent = "🔐 已鎖定身分";
           lockPill.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 border border-emerald-400/40 text-emerald-300";
-          lockPill.textContent = "已鎖定身分";
         }
         if (inputRow) inputRow.classList.add("hidden");
         if (lockedBox) lockedBox.classList.remove("hidden");
         if (lockedName) lockedName.textContent = currentUsername;
-        if (helperText) {
-          helperText.innerHTML = '本機調度員身分已鎖定，防止誤選他人帳號。如需變更請由老師至管理者後台解除鎖定。';
-        }
       } else {
         if (navBadge) {
           navBadge.className = "px-2.5 py-1 rounded-xl bg-amber-500/15 border border-amber-400/45 text-amber-200 text-[11px] sm:text-xs font-bold flex items-center gap-1.5 max-w-[155px] sm:max-w-[230px]";
@@ -2358,14 +2434,11 @@
         if (navText) navText.textContent = "尚未設定身分";
 
         if (lockPill) {
-          lockPill.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 border border-amber-400/40 text-amber-300";
           lockPill.textContent = "尚未設定（僅可查榜）";
+          lockPill.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 border border-amber-400/40 text-amber-300";
         }
         if (inputRow) inputRow.classList.remove("hidden");
         if (lockedBox) lockedBox.classList.add("hidden");
-        if (helperText) {
-          helperText.innerHTML = '請先輸入你的<strong class="text-cyan-300">真實座號與姓名</strong>（或從下方本房預建名單初次點選），設定後將自動鎖定不可隨意切換他人身分。未設定身分前僅能參看英雄榜。';
-        }
       }
 
       const roomNameEl = document.getElementById("current-room-name-display");
@@ -2375,44 +2448,49 @@
 
       const rooms = getMergedRoomsMap();
       const roomObj = rooms[currentRoomCode] || { users: [] };
-      const users = Array.isArray(roomObj.users) ? roomObj.users : [];
-      const countLabel = document.getElementById("roster-count-label");
-      const pillsBox = document.getElementById("roster-pills-container");
-      if (countLabel) countLabel.textContent = `${users.length} 人`;
-      if (pillsBox) {
-        if (users.length === 0) {
-          pillsBox.innerHTML = '<span class="text-xs text-slate-500">目前房間尚無預建名單，請直接於上方輸入姓名。</span>';
+      const roster = Array.isArray(roomObj.users) ? roomObj.users : [];
+      const rosterCountEl = document.getElementById("roster-count-label");
+      const rosterContainer = document.getElementById("roster-pills-container");
+
+      if (rosterCountEl) rosterCountEl.textContent = `${roster.length} 人`;
+      if (rosterContainer) {
+        if (roster.length === 0) {
+          rosterContainer.innerHTML = `<span class="text-xs text-slate-500">目前房間尚無預建名單，請直接於上方輸入姓名。</span>`;
         } else {
-          pillsBox.innerHTML = users
-            .map((u) => {
-              const safeU = escapeHtml(u);
-              const isMe = isIdentityLocked && currentUsername === u;
+          rosterContainer.innerHTML = roster
+            .map((name) => {
+              const isMe = isIdentityLocked && currentUsername === name;
               if (isIdentityLocked) {
-                return `<span class="px-2.5 py-1 rounded-lg text-xs font-bold ${isMe ? "bg-emerald-500/25 border border-emerald-400 text-emerald-200" : "bg-slate-900/70 border border-slate-800 text-slate-500"}">${isMe ? "🔒 " : ""}${safeU}</span>`;
+                return `<span class="px-2.5 py-1 rounded-lg text-xs font-bold border ${
+                  isMe
+                    ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                    : "bg-slate-900/60 border-slate-800 text-slate-500 cursor-not-allowed"
+                }">${escapeHtml(name)}${isMe ? " (本機)" : ""}</span>`;
               }
-              return `<button type="button" onclick="selectRosterUser('${safeU.replace(/'/g, "\\'")}')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-cyan-500/20 border border-slate-700 hover:border-cyan-400 text-xs font-bold text-slate-200 transition">${safeU}</button>`;
+              return `<button type="button" onclick="selectRosterIdentity('${escapeHtml(name)}')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-cyan-500/20 border border-slate-700 hover:border-cyan-400 text-xs font-bold text-slate-200 transition">${escapeHtml(name)}</button>`;
             })
             .join("");
         }
       }
     }
 
-    function lockUserIdentity(name) {
+    function lockIdentityWithName(name) {
       const clean = String(name || "").trim();
       if (!clean) {
-        showToast("請先輸入座號與姓名！", "⚠️");
+        showToast("請先輸入調度員座號與姓名！", "⚠️");
         return false;
       }
       if (isIdentityLocked) {
-        showToast("本機身分已鎖定，無法切換為其他同學！", "🔒");
+        showToast("本機身分已鎖定，無法隨意切換他人身分！", "🔐");
         return false;
       }
       currentUsername = clean;
       isIdentityLocked = true;
       safeSetStorage(STORAGE_USER_KEY, clean);
-      safeSetStorage(STORAGE_USER_LOCKED_KEY, "1");
+      safeSetStorage(STORAGE_USER_LOCKED_KEY, "true");
       SoundFX.correct();
       updateIdentityAndRoomUI();
+      renderAllLeaderboards();
       showToast(`已鎖定調度員身分：${clean}`, "🔒");
       return true;
     }
@@ -2420,52 +2498,44 @@
     window.applyCustomUsername = function () {
       SoundFX.click();
       const input = document.getElementById("input-username");
-      const val = input ? input.value.trim() : "";
-      lockUserIdentity(val);
+      if (!input) return;
+      lockIdentityWithName(input.value);
     };
 
-    window.selectRosterUser = function (name) {
+    window.selectRosterIdentity = function (name) {
       SoundFX.click();
-      lockUserIdentity(name);
+      lockIdentityWithName(name);
     };
 
     function ensureIdentityBeforePlay() {
       if (isIdentityLocked && currentUsername) return true;
       SoundFX.wrong();
-      showToast("未設定身分僅可參看英雄榜！請先於「1️⃣ 調度員身分設定」輸入並鎖定姓名。", "⚠️");
+      showToast("請先完成「1️⃣ 調度員身分設定與鎖定」才能進行挑戰！", "⚠️");
       const card = document.getElementById("card-identity-setup");
       const input = document.getElementById("input-username");
-      if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+      if (card) {
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        card.classList.add("ring-2", "ring-amber-400");
+        setTimeout(() => card.classList.remove("ring-2", "ring-amber-400"), 1500);
+      }
       if (input) input.focus();
       return false;
     }
 
-    window.joinCustomRoom = async function () {
+    window.joinCustomRoom = function () {
       SoundFX.click();
       const input = document.getElementById("input-room-code");
-      const code = (input ? input.value : "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+      const code = (input ? input.value : "").trim().toUpperCase();
       if (!code) {
         showToast("請輸入老師提供的房間連線碼！", "⚠️");
         return;
       }
-
-      const rooms = getMergedRoomsMap();
-      if (!rooms[code]) {
-        localRoomsMap[code] = {
-          code,
-          name: `班級實驗室 (${code})`,
-          users: []
-        };
-        saveLocalRoomsMap();
-        await syncRoomToCloud(localRoomsMap[code]);
-      }
-
       currentRoomCode = code;
       safeSetStorage(STORAGE_ROOM_KEY, code);
       if (input) input.value = "";
       updateIdentityAndRoomUI();
       renderAllLeaderboards();
-      showToast(`已切換至「${getRoomDisplayName(code)}」`, "🚪");
+      showToast(`已切換至實驗室：${getRoomDisplayName(code)}`, "🚪");
     };
 
     window.joinPublicLobby = function () {
@@ -2477,20 +2547,19 @@
       showToast("已返回公開實驗大廳", "🏠");
     };
 
-    // ==================== 排行榜渲染（單局最高榜：一般挑戰 vs Kahoot 完全分開） ====================
+    // ==================== 2. 排行榜系統（僅單局最高榜，一般挑戰 vs Kahoot 完全分開） ====================
     window.setLeaderboardMode = function (mode) {
       SoundFX.click();
-      lbMode = mode === "kahoot" ? "kahoot" : "solo";
-
-      const soloBtn = document.getElementById("tab-lb-mode-solo");
-      const kahootBtn = document.getElementById("tab-lb-mode-kahoot");
-      if (soloBtn && kahootBtn) {
-        if (lbMode === "solo") {
-          soloBtn.className = "py-2 px-2 rounded-lg text-xs font-black bg-cyan-500 text-slate-950 transition";
-          kahootBtn.className = "py-2 px-2 rounded-lg text-xs font-black text-slate-400 hover:text-white transition";
+      leaderboardMode = mode === "kahoot" ? "kahoot" : "solo";
+      const soloTab = document.getElementById("tab-lb-mode-solo");
+      const kahootTab = document.getElementById("tab-lb-mode-kahoot");
+      if (soloTab && kahootTab) {
+        if (leaderboardMode === "solo") {
+          soloTab.className = "py-2 px-2 rounded-lg text-xs font-black bg-cyan-500 text-slate-950 transition";
+          kahootTab.className = "py-2 px-2 rounded-lg text-xs font-black text-slate-400 hover:text-white transition";
         } else {
-          soloBtn.className = "py-2 px-2 rounded-lg text-xs font-black text-slate-400 hover:text-white transition";
-          kahootBtn.className = "py-2 px-2 rounded-lg text-xs font-black bg-fuchsia-500 text-white transition";
+          kahootTab.className = "py-2 px-2 rounded-lg text-xs font-black bg-fuchsia-500 text-white transition";
+          soloTab.className = "py-2 px-2 rounded-lg text-xs font-black text-slate-400 hover:text-white transition";
         }
       }
       renderAllLeaderboards();
@@ -2498,96 +2567,100 @@
 
     window.setLeaderboardScope = function (scope) {
       SoundFX.click();
-      lbScope = scope === "global" ? "global" : "room";
-
-      const pairs = [
+      leaderboardScope = scope === "global" ? "global" : "room";
+      [
         ["tab-lb-scope-room", "tab-lb-scope-global"],
         ["res-tab-lb-room", "res-tab-lb-global"]
-      ];
-      pairs.forEach(([rId, gId]) => {
-        const rBtn = document.getElementById(rId);
-        const gBtn = document.getElementById(gId);
-        if (!rBtn || !gBtn) return;
-        if (lbScope === "room") {
-          rBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold bg-slate-800 text-cyan-300 border border-cyan-400/40 transition";
-          gBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition";
-        } else {
-          rBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition";
-          gBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold bg-slate-800 text-cyan-300 border border-cyan-400/40 transition";
+      ].forEach(([roomId, globalId]) => {
+        const rBtn = document.getElementById(roomId);
+        const gBtn = document.getElementById(globalId);
+        if (rBtn && gBtn) {
+          if (leaderboardScope === "room") {
+            rBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold bg-slate-800 text-cyan-300 border border-cyan-400/40 transition";
+            gBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition";
+          } else {
+            gBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold bg-slate-800 text-cyan-300 border border-cyan-400/40 transition";
+            rBtn.className = "py-1.5 px-2 rounded-lg text-xs font-bold text-slate-400 hover:text-white transition";
+          }
         }
       });
       renderAllLeaderboards();
     };
 
-    function getSortedLeaderboardEntries(mode, scope, targetRoomCode) {
-      const sourceMap = mode === "kahoot" ? getMergedKahootProfilesMap() : getMergedSoloProfilesMap();
-      const entries = Object.values(sourceMap).filter((item) => {
-        if (!item || !item.username) return false;
-        if (scope === "room") {
-          return (item.roomCode || DEFAULT_ROOM_CODE) === targetRoomCode;
-        }
-        return true;
+    function getMergedProfilesList(mode) {
+      const localMap = mode === "kahoot" ? localKahootScoresMap : localSoloScoresMap;
+      const cloudMap = mode === "kahoot" ? cloudKahootScoresMap : cloudSoloScoresMap;
+      const combined = {};
+
+      [localMap, cloudMap].forEach((source) => {
+        Object.keys(source).forEach((key) => {
+          const item = source[key];
+          if (!item || !item.username) return;
+          const existing = combined[key];
+          if (!existing || (item.bestScore || 0) >= (existing.bestScore || 0)) {
+            combined[key] = { ...existing, ...item };
+          }
+        });
       });
 
-      entries.sort((a, b) => {
-        const scoreDiff = (Number(b.bestScore) || 0) - (Number(a.bestScore) || 0);
-        if (scoreDiff !== 0) return scoreDiff;
-        return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
-      });
-      return entries;
+      return Object.values(combined);
     }
 
-    function renderLeaderboardHTML(entries, mode, scope) {
-      if (!entries || entries.length === 0) {
-        const label = mode === "kahoot" ? "Kahoot 競技" : "一般單局挑戰";
-        return `<div class="text-center py-8 text-xs text-slate-500">目前尚無${label}上榜紀錄！</div>`;
+    function renderLeaderboardContainer(containerEl, mode, scope) {
+      if (!containerEl) return;
+      let list = getMergedProfilesList(mode);
+      if (scope === "room") {
+        list = list.filter((p) => (p.roomCode || DEFAULT_ROOM_CODE) === currentRoomCode);
       }
 
-      return entries
-        .map((item, idx) => {
+      list.sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0));
+
+      if (list.length === 0) {
+        containerEl.innerHTML = `<div class="text-center py-8 text-xs text-slate-500">目前尚無${
+          mode === "kahoot" ? " Kahoot 競技" : "一般挑戰"
+        }紀錄，快來搶佔榜首！</div>`;
+        return;
+      }
+
+      containerEl.innerHTML = list
+        .slice(0, 30)
+        .map((p, idx) => {
           const rank = idx + 1;
-          let medal = `<span class="font-mono-tech text-xs font-black text-slate-400 w-6 text-center">#${rank}</span>`;
-          let borderClass = "border-slate-800 bg-slate-950/75";
-          if (rank === 1) {
-            medal = '<span class="text-base w-6 text-center">🥇</span>';
-            borderClass = "border-amber-400/55 bg-amber-500/10";
-          } else if (rank === 2) {
-            medal = '<span class="text-base w-6 text-center">🥈</span>';
-            borderClass = "border-slate-300/45 bg-slate-400/10";
-          } else if (rank === 3) {
-            medal = '<span class="text-base w-6 text-center">🥉</span>';
-            borderClass = "border-orange-400/45 bg-orange-500/10";
-          }
-
-          const isMe = isIdentityLocked && item.username === currentUsername;
-          const roomTag = scope === "global"
-            ? `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-400">${escapeHtml(getRoomDisplayName(item.roomCode || DEFAULT_ROOM_CODE))}</span>`
-            : "";
-
-          const subInfo = mode === "kahoot"
-            ? `參賽 ${Number(item.gamesPlayed) || 1} 場・冠軍 ${Number(item.wins) || 0} 次`
-            : `完成 ${Number(item.gamesPlayed) || 1} 局・最佳正確率 ${Number(item.bestAccuracy) || 0}%`;
+          const medal = rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : `#${rank}`;
+          const isMe = isIdentityLocked && p.username === currentUsername;
+          const roomLabel = getRoomDisplayName(p.roomCode || DEFAULT_ROOM_CODE);
+          const subText =
+            mode === "kahoot"
+              ? `參賽 ${p.gamesPlayed || 1} 場・冠軍 ${p.wins || 0} 次`
+              : `完成 ${p.gamesPlayed || 1} 局・雙極全對率 ${p.bestAccuracy || 0}%`;
 
           return `
-            <div class="p-2.5 rounded-xl border ${borderClass} flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                ${medal}
+            <div class="p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+              isMe
+                ? "bg-cyan-500/15 border-cyan-400/60"
+                : rank === 1
+                ? "bg-amber-500/10 border-amber-400/40"
+                : "bg-slate-950/80 border-slate-800/90"
+            }">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="w-7 text-center font-mono-tech font-black text-sm ${
+                  rank <= 3 ? "text-amber-300" : "text-slate-400"
+                }">${medal}</span>
                 <div class="min-w-0">
-                  <div class="flex items-center gap-1.5">
-                    <span class="text-xs sm:text-sm font-black ${isMe ? "text-cyan-300" : "text-white"} truncate">
-                      ${escapeHtml(item.username)}
-                    </span>
-                    ${isMe ? '<span class="text-[10px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-300 font-bold">我</span>' : ""}
-                    ${roomTag}
+                  <div class="text-xs sm:text-sm font-black text-white truncate flex items-center gap-1.5">
+                    <span>${escapeHtml(p.username)}</span>
+                    ${isMe ? `<span class="text-[10px] px-1.5 py-0.2 rounded bg-cyan-400 text-slate-950 font-black">YOU</span>` : ""}
                   </div>
-                  <div class="text-[11px] text-slate-400">${subInfo}</div>
+                  <div class="text-[11px] text-slate-400 truncate">
+                    ${scope === "global" ? `🏠 ${escapeHtml(roomLabel)}・` : ""}${subText}
+                  </div>
                 </div>
               </div>
               <div class="text-right shrink-0">
-                <div class="font-mono-tech text-sm sm:text-base font-black ${mode === "kahoot" ? "text-fuchsia-300" : "text-cyan-300"}">
-                  ${Number(item.bestScore) || 0}
-                </div>
-                <div class="text-[10px] text-slate-500">單局最高</div>
+                <div class="font-mono-tech font-black text-sm sm:text-base ${
+                  mode === "kahoot" ? "text-fuchsia-300" : "text-cyan-300"
+                }">${p.bestScore || 0}</div>
+                <div class="text-[10px] text-slate-500">單局最高分</div>
               </div>
             </div>
           `;
@@ -2596,62 +2669,119 @@
     }
 
     function renderAllLeaderboards() {
-      const homeList = document.getElementById("home-leaderboard-list");
-      if (homeList) {
-        const entries = getSortedLeaderboardEntries(lbMode, lbScope, currentRoomCode);
-        homeList.innerHTML = renderLeaderboardHTML(entries, lbMode, lbScope);
-      }
-
-      const resList = document.getElementById("result-leaderboard-list");
-      if (resList) {
-        const soloEntries = getSortedLeaderboardEntries("solo", lbScope, currentRoomCode);
-        resList.innerHTML = renderLeaderboardHTML(soloEntries, "solo", lbScope);
-      }
-
-      const kahootEntries = getSortedLeaderboardEntries("kahoot", "room", currentRoomCode);
-      const kahootHtml = renderLeaderboardHTML(kahootEntries, "kahoot", "room");
-      const kLobbyHist = document.getElementById("kahoot-lobby-history-list");
-      const kPodiumHist = document.getElementById("kahoot-podium-history-list");
-      if (kLobbyHist) kLobbyHist.innerHTML = kahootHtml;
-      if (kPodiumHist) kPodiumHist.innerHTML = kahootHtml;
+      renderLeaderboardContainer(
+        document.getElementById("home-leaderboard-list"),
+        leaderboardMode,
+        leaderboardScope
+      );
+      renderLeaderboardContainer(
+        document.getElementById("result-leaderboard-list"),
+        "solo",
+        leaderboardScope
+      );
+      renderRoomKahootHistoryLists();
     }
 
-    // ==================== 畫面切換控制 ====================
-    function switchMainScreen(screenName) {
-      const home = document.getElementById("screen-home");
-      const game = document.getElementById("screen-game");
-      const result = document.getElementById("screen-result");
-      const kahoot = document.getElementById("screen-kahoot");
-      const soloActions = document.getElementById("nav-solo-actions");
+    function renderRoomKahootHistoryLists() {
+      const list = getMergedProfilesList("kahoot")
+        .filter((p) => (p.roomCode || DEFAULT_ROOM_CODE) === currentRoomCode)
+        .sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0));
 
-      if (home) home.classList.add("hidden");
-      if (game) game.classList.add("hidden");
-      if (result) result.classList.add("hidden");
-      if (kahoot) kahoot.classList.add("hidden");
-      if (soloActions) soloActions.classList.add("hidden");
+      const html =
+        list.length === 0
+          ? `<div class="text-xs text-slate-500 text-center py-4">本房間尚無 Kahoot 競技紀錄</div>`
+          : list
+              .slice(0, 15)
+              .map((p, idx) => {
+                const rank = idx + 1;
+                const medal = rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : `#${rank}`;
+                return `
+                  <div class="px-3 py-2 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between text-xs">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="font-mono-tech font-black text-amber-300 w-6">${medal}</span>
+                      <span class="font-bold text-white truncate">${escapeHtml(p.username)}</span>
+                    </div>
+                    <div class="flex items-center gap-3 shrink-0">
+                      <span class="text-[11px] text-slate-400">冠軍 ${p.wins || 0} 次</span>
+                      <span class="font-mono-tech font-black text-fuchsia-300">${p.bestScore || 0} 分</span>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("");
 
-      if (screenName === "home" && home) {
-        home.classList.remove("hidden");
-        renderAllLeaderboards();
-      } else if (screenName === "game" && game) {
-        game.classList.remove("hidden");
-        if (soloActions) soloActions.classList.remove("hidden");
-      } else if (screenName === "result" && result) {
-        result.classList.remove("hidden");
-        renderAllLeaderboards();
-      } else if (screenName === "kahoot" && kahoot) {
-        kahoot.classList.remove("hidden");
+      const lobbyHistory = document.getElementById("kahoot-lobby-history-list");
+      const podiumHistory = document.getElementById("kahoot-podium-history-list");
+      if (lobbyHistory) lobbyHistory.innerHTML = html;
+      if (podiumHistory) podiumHistory.innerHTML = html;
+    }
+
+    async function recordSoloScoreToProfile(finalScore, accuracy) {
+      if (!isIdentityLocked || !currentUsername) return;
+      const docKey = `${currentRoomCode}__${currentUsername}`;
+      const existing =
+        cloudSoloScoresMap[docKey] || localSoloScoresMap[docKey] || {
+          username: currentUsername,
+          roomCode: currentRoomCode,
+          bestScore: 0,
+          bestAccuracy: 0,
+          gamesPlayed: 0
+        };
+
+      const isNewBest = finalScore >= (existing.bestScore || 0);
+      const updated = {
+        username: currentUsername,
+        roomCode: currentRoomCode,
+        bestScore: isNewBest ? finalScore : existing.bestScore,
+        bestAccuracy: isNewBest ? accuracy : Math.max(existing.bestAccuracy || 0, accuracy),
+        gamesPlayed: (existing.gamesPlayed || 0) + 1,
+        updatedAt: Date.now()
+      };
+
+      localSoloScoresMap[docKey] = updated;
+      saveLocalSoloScoresMap();
+
+      if (isCloudConnected && db) {
+        try {
+          await setDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_SOLO_SCORES, docKey), updated);
+        } catch (e) {}
+      }
+      renderAllLeaderboards();
+    }
+
+    async function recordKahootScoreToProfile(username, roomCode, matchScore, isWinner) {
+      if (!username || username.startsWith("🤖")) return;
+      const docKey = `${roomCode}__${username}`;
+      const existing =
+        cloudKahootScoresMap[docKey] || localKahootScoresMap[docKey] || {
+          username,
+          roomCode,
+          bestScore: 0,
+          wins: 0,
+          gamesPlayed: 0
+        };
+
+      const updated = {
+        username,
+        roomCode,
+        bestScore: Math.max(existing.bestScore || 0, matchScore),
+        wins: (existing.wins || 0) + (isWinner ? 1 : 0),
+        gamesPlayed: (existing.gamesPlayed || 0) + 1,
+        updatedAt: Date.now()
+      };
+
+      localKahootScoresMap[docKey] = updated;
+      saveLocalKahootScoresMap();
+
+      if (isCloudConnected && db) {
+        try {
+          await setDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, docKey), updated);
+        } catch (e) {}
       }
     }
 
-    window.backToHome = function () {
-      SoundFX.click();
-      stopSoloTimer();
-      switchMainScreen("home");
-    };
-
-    // ==================== 單人模擬答題流程 ====================
-    function buildQuestionDeck(mode) {
+    // ==================== 3. 單人模擬答題流程與階段主題彈窗 ====================
+    function buildQuestionsForSoloMode(mode) {
       if (mode === "standard") {
         const lv1 = shuffleArray(QUESTION_BANK.filter((q) => q.level === "lv1")).slice(0, 4);
         const lv2 = shuffleArray(QUESTION_BANK.filter((q) => q.level === "lv2")).slice(0, 4);
@@ -2662,29 +2792,36 @@
       if (mode === "endurance") {
         return shuffleArray(QUESTION_BANK).map(prepareRandomizedQuestion);
       }
-      const filtered = QUESTION_BANK.filter((q) => q.level === mode);
-      return shuffleArray(filtered).map(prepareRandomizedQuestion);
+      return shuffleArray(QUESTION_BANK.filter((q) => q.level === mode)).map(prepareRandomizedQuestion);
     }
 
     window.startSoloGame = function (mode) {
       if (!ensureIdentityBeforePlay()) return;
       SoundFX.click();
 
-      soloState.mode = mode || "standard";
-      soloState.questions = buildQuestionDeck(soloState.mode);
-      soloState.currentIndex = 0;
-      soloState.score = 0;
-      soloState.combo = 0;
-      soloState.maxCombo = 0;
-      soloState.correctCount = 0;
-      soloState.selectedAnode = null;
-      soloState.selectedCathode = null;
-      soloState.isAnswered = false;
-      soloState.isPausedForStageIntro = false;
-      soloState.lastShownStageKey = "";
-      soloState.wrongHistory = [];
+      const questions = buildQuestionsForSoloMode(mode);
+      clearInterval(soloState.timerId);
 
-      switchMainScreen("game");
+      soloState = {
+        active: true,
+        mode,
+        questions,
+        currentIndex: 0,
+        score: 0,
+        combo: 0,
+        maxCombo: 0,
+        correctCount: 0,
+        selectedAnode: null,
+        selectedCathode: null,
+        answered: false,
+        timeLeft: 20,
+        timerId: null,
+        pausedForStage: false,
+        lastShownStage: null,
+        wrongItems: []
+      };
+
+      switchMainScreen("screen-game");
       resizeElectroCanvas();
       loadCurrentSoloQuestion();
     };
@@ -2693,29 +2830,42 @@
       startSoloGame(soloState.mode || "standard");
     };
 
-    function getStageKeyForQuestion(q, mode) {
-      if (mode === "endurance") return "endurance";
-      return q.level || "lv1";
-    }
+    window.backToHome = function () {
+      SoundFX.click();
+      clearInterval(soloState.timerId);
+      soloState.active = false;
+      switchMainScreen("screen-home");
+      renderAllLeaderboards();
+    };
 
-    function showStageIntroModal(stageKey) {
+    function checkAndShowStageIntro(q) {
+      const stageKey = soloState.mode === "endurance" && soloState.currentIndex === 0 ? "endurance" : q.level;
+      const shouldShow =
+        soloState.mode === "endurance"
+          ? soloState.currentIndex === 0 && soloState.lastShownStage !== "endurance"
+          : soloState.lastShownStage !== q.level;
+
+      if (!shouldShow) return false;
+
+      soloState.lastShownStage = stageKey;
+      soloState.pausedForStage = true;
+      clearInterval(soloState.timerId);
+
       const info = STAGE_INFO_MAP[stageKey] || STAGE_INFO_MAP.lv1;
-      soloState.isPausedForStageIntro = true;
-      stopSoloTimer();
-
       document.getElementById("stage-intro-badge").textContent = info.badge;
       document.getElementById("stage-intro-title").textContent = info.title;
       document.getElementById("stage-intro-desc").textContent = info.desc;
       document.getElementById("stage-intro-tip").textContent = info.tip;
       document.getElementById("modal-stage-intro").classList.remove("hidden");
       SoundFX.stage();
+      return true;
     }
 
     window.confirmStageIntroAndStart = function () {
       SoundFX.click();
       document.getElementById("modal-stage-intro").classList.add("hidden");
-      soloState.isPausedForStageIntro = false;
-      startSoloTimer();
+      soloState.pausedForStage = false;
+      startSoloQuestionTimer();
     };
 
     function loadCurrentSoloQuestion() {
@@ -2727,19 +2877,23 @@
 
       soloState.selectedAnode = null;
       soloState.selectedCathode = null;
-      soloState.isAnswered = false;
-      soloState.timeLimit = 20;
+      soloState.answered = false;
       soloState.timeLeft = 20;
 
-      const total = soloState.questions.length;
+      labBubbles = [];
+      labDepositThickness = 0;
+
       document.getElementById("game-stage-badge").textContent = q.level.toUpperCase();
-      document.getElementById("game-progress-text").textContent = `第 ${soloState.currentIndex + 1} / ${total} 題`;
+      document.getElementById("game-progress-text").textContent = `第 ${soloState.currentIndex + 1} / ${soloState.questions.length} 題`;
       document.getElementById("game-score-text").textContent = soloState.score;
+      document.getElementById("game-timer-text").textContent = "20.0";
+      document.getElementById("game-timer-bar").style.width = "100%";
+      document.getElementById("game-timer-bar").className = "h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-100";
 
       const comboBadge = document.getElementById("game-combo-badge");
       if (soloState.combo >= 2) {
-        comboBadge.classList.remove("hidden");
         comboBadge.textContent = `🔥 ${soloState.combo} 連勝`;
+        comboBadge.classList.remove("hidden");
       } else {
         comboBadge.classList.add("hidden");
       }
@@ -2754,67 +2908,52 @@
         canvasWrap.className = "relative w-full h-24 sm:h-56 lg:h-64 my-1 sm:my-2 rounded-xl bg-slate-950/90 border border-slate-800 overflow-hidden transition-all duration-200";
       }
 
-      const feedbackBox = document.getElementById("game-feedback-box");
-      if (feedbackBox) feedbackBox.classList.add("hidden");
+      document.getElementById("game-feedback-box").classList.add("hidden");
 
       const submitBtn = document.getElementById("btn-submit-answer");
       const nextBtn = document.getElementById("btn-next-question");
-      if (submitBtn) {
-        submitBtn.classList.remove("hidden");
-        submitBtn.disabled = true;
-        submitBtn.className = "w-full py-2.5 sm:py-3.5 rounded-xl sm:rounded-2xl bg-slate-800 text-slate-500 font-black text-xs sm:text-base transition shadow-lg";
-        submitBtn.textContent = "請先分別點選「陽極」與「陰極」產物";
-      }
-      if (nextBtn) {
-        nextBtn.classList.add("hidden");
-      }
+      submitBtn.classList.remove("hidden");
+      submitBtn.disabled = true;
+      submitBtn.className = "w-full py-2.5 sm:py-3.5 rounded-xl sm:rounded-2xl bg-slate-800 text-slate-500 font-black text-xs sm:text-base transition shadow-lg";
+      submitBtn.textContent = "請先分別點選「陽極」與「陰極」產物";
+      nextBtn.classList.add("hidden");
 
-      renderSoloOptions();
-      updateTimerDisplay();
+      renderSoloOptionButtons();
 
-      const stageKey = getStageKeyForQuestion(q, soloState.mode);
-      if (stageKey !== soloState.lastShownStageKey) {
-        soloState.lastShownStageKey = stageKey;
-        showStageIntroModal(stageKey);
-      } else {
-        startSoloTimer();
+      const paused = checkAndShowStageIntro(q);
+      if (!paused) {
+        startSoloQuestionTimer();
       }
     }
 
-    function renderSoloOptions() {
+    function renderSoloOptionButtons() {
       const q = soloState.questions[soloState.currentIndex];
-      if (!q) return;
-
-      const letters = ["A", "B", "C", "D"];
       const anodeGrid = document.getElementById("anode-options-grid");
       const cathodeGrid = document.getElementById("cathode-options-grid");
+      const letters = ["A", "B", "C", "D"];
 
       if (anodeGrid) {
         anodeGrid.innerHTML = q.anodeOptions
           .map((opt, idx) => {
-            let style = "bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200";
-            if (!soloState.isAnswered && soloState.selectedAnode === idx) {
-              style = "bg-pink-500/25 border-pink-400 text-white ring-1 ring-pink-400";
-            } else if (soloState.isAnswered) {
+            let cls =
+              "option-btn w-full px-2.5 py-1.5 sm:py-2.5 rounded-xl border text-left text-xs sm:text-sm font-bold flex items-center gap-2 ";
+            if (soloState.answered) {
               if (idx === q.anodeCorrect) {
-                style = "bg-emerald-500/25 border-emerald-400 text-emerald-200 font-black";
-              } else if (soloState.selectedAnode === idx) {
-                style = "bg-rose-500/25 border-rose-400 text-rose-200 line-through";
+                cls += "bg-emerald-500/25 border-emerald-400 text-emerald-200";
+              } else if (idx === soloState.selectedAnode) {
+                cls += "bg-rose-500/25 border-rose-400 text-rose-200";
               } else {
-                style = "bg-slate-950/60 border-slate-800 text-slate-500";
+                cls += "bg-slate-900/50 border-slate-800 text-slate-500";
               }
+            } else if (idx === soloState.selectedAnode) {
+              cls += "bg-pink-500/25 border-pink-400 text-white shadow-md shadow-pink-500/20";
+            } else {
+              cls += "bg-slate-900/85 hover:bg-slate-800 border-slate-700/80 text-slate-200";
             }
-            return `
-              <button
-                type="button"
-                onclick="selectSoloOption('anode', ${idx})"
-                ${soloState.isAnswered ? "disabled" : ""}
-                class="option-btn w-full px-2.5 py-1.5 sm:px-3 sm:py-2.5 rounded-lg sm:rounded-xl border text-left text-[11px] sm:text-xs font-bold flex items-center gap-1.5 leading-tight ${style}"
-              >
-                <span class="font-mono-tech text-[10px] px-1.5 py-0.5 rounded bg-slate-950/80 text-pink-300 shrink-0">${letters[idx]}</span>
-                <span class="truncate sm:whitespace-normal">${escapeHtml(opt)}</span>
-              </button>
-            `;
+            return `<button type="button" ${soloState.answered ? "disabled" : ""} onclick="selectSoloOption('anode', ${idx})" class="${cls}">
+              <span class="w-5 h-5 rounded-md bg-slate-950/90 border border-slate-700 flex items-center justify-center text-[10px] font-mono-tech shrink-0">${letters[idx]}</span>
+              <span class="truncate sm:whitespace-normal leading-tight">${escapeHtml(opt)}</span>
+            </button>`;
           })
           .join("");
       }
@@ -2822,100 +2961,81 @@
       if (cathodeGrid) {
         cathodeGrid.innerHTML = q.cathodeOptions
           .map((opt, idx) => {
-            let style = "bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200";
-            if (!soloState.isAnswered && soloState.selectedCathode === idx) {
-              style = "bg-cyan-500/25 border-cyan-400 text-white ring-1 ring-cyan-400";
-            } else if (soloState.isAnswered) {
+            let cls =
+              "option-btn w-full px-2.5 py-1.5 sm:py-2.5 rounded-xl border text-left text-xs sm:text-sm font-bold flex items-center gap-2 ";
+            if (soloState.answered) {
               if (idx === q.cathodeCorrect) {
-                style = "bg-emerald-500/25 border-emerald-400 text-emerald-200 font-black";
-              } else if (soloState.selectedCathode === idx) {
-                style = "bg-rose-500/25 border-rose-400 text-rose-200 line-through";
+                cls += "bg-emerald-500/25 border-emerald-400 text-emerald-200";
+              } else if (idx === soloState.selectedCathode) {
+                cls += "bg-rose-500/25 border-rose-400 text-rose-200";
               } else {
-                style = "bg-slate-950/60 border-slate-800 text-slate-500";
+                cls += "bg-slate-900/50 border-slate-800 text-slate-500";
               }
+            } else if (idx === soloState.selectedCathode) {
+              cls += "bg-cyan-500/25 border-cyan-400 text-white shadow-md shadow-cyan-500/20";
+            } else {
+              cls += "bg-slate-900/85 hover:bg-slate-800 border-slate-700/80 text-slate-200";
             }
-            return `
-              <button
-                type="button"
-                onclick="selectSoloOption('cathode', ${idx})"
-                ${soloState.isAnswered ? "disabled" : ""}
-                class="option-btn w-full px-2.5 py-1.5 sm:px-3 sm:py-2.5 rounded-lg sm:rounded-xl border text-left text-[11px] sm:text-xs font-bold flex items-center gap-1.5 leading-tight ${style}"
-              >
-                <span class="font-mono-tech text-[10px] px-1.5 py-0.5 rounded bg-slate-950/80 text-cyan-300 shrink-0">${letters[idx]}</span>
-                <span class="truncate sm:whitespace-normal">${escapeHtml(opt)}</span>
-              </button>
-            `;
+            return `<button type="button" ${soloState.answered ? "disabled" : ""} onclick="selectSoloOption('cathode', ${idx})" class="${cls}">
+              <span class="w-5 h-5 rounded-md bg-slate-950/90 border border-slate-700 flex items-center justify-center text-[10px] font-mono-tech shrink-0">${letters[idx]}</span>
+              <span class="truncate sm:whitespace-normal leading-tight">${escapeHtml(opt)}</span>
+            </button>`;
           })
           .join("");
       }
     }
 
     window.selectSoloOption = function (pole, idx) {
-      if (soloState.isAnswered || soloState.isPausedForStageIntro) return;
+      if (soloState.answered || soloState.pausedForStage) return;
       SoundFX.click();
+      if (pole === "anode") soloState.selectedAnode = idx;
+      else soloState.selectedCathode = idx;
 
-      if (pole === "anode") {
-        soloState.selectedAnode = idx;
-      } else {
-        soloState.selectedCathode = idx;
-      }
-
-      renderSoloOptions();
+      renderSoloOptionButtons();
 
       const submitBtn = document.getElementById("btn-submit-answer");
-      if (submitBtn && soloState.selectedAnode !== null && soloState.selectedCathode !== null) {
+      if (soloState.selectedAnode !== null && soloState.selectedCathode !== null) {
         submitBtn.disabled = false;
-        submitBtn.className = "w-full py-2.5 sm:py-3.5 rounded-xl sm:rounded-2xl bg-gradient-to-r from-cyan-400 to-blue-500 hover:from-cyan-300 hover:to-blue-400 text-slate-950 font-black text-xs sm:text-base transition shadow-lg shadow-cyan-500/25";
+        submitBtn.className =
+          "w-full py-2.5 sm:py-3.5 rounded-xl sm:rounded-2xl bg-gradient-to-r from-pink-500 via-purple-500 to-cyan-500 hover:opacity-95 text-white font-black text-xs sm:text-base transition shadow-lg shadow-cyan-500/20";
         submitBtn.textContent = "⚡ 啟動電解槽並確認產物";
       }
     };
 
-    function startSoloTimer() {
-      stopSoloTimer();
-      soloState.timerInterval = setInterval(() => {
-        if (soloState.isAnswered || soloState.isPausedForStageIntro) return;
+    function startSoloQuestionTimer() {
+      clearInterval(soloState.timerId);
+      const timerText = document.getElementById("game-timer-text");
+      const timerBar = document.getElementById("game-timer-bar");
+
+      soloState.timerId = setInterval(() => {
+        if (!soloState.active || soloState.answered || soloState.pausedForStage) return;
         soloState.timeLeft = Math.max(0, soloState.timeLeft - 0.1);
-        updateTimerDisplay();
+
+        if (timerText) timerText.textContent = soloState.timeLeft.toFixed(1);
+        if (timerBar) {
+          const pct = (soloState.timeLeft / 20) * 100;
+          timerBar.style.width = `${pct}%`;
+          if (soloState.timeLeft <= 5) {
+            timerBar.className = "h-full bg-rose-500 transition-all duration-100";
+          }
+        }
+
         if (soloState.timeLeft <= 0) {
-          stopSoloTimer();
+          clearInterval(soloState.timerId);
           evaluateSoloAnswer(true);
         }
       }, 100);
     }
 
-    function stopSoloTimer() {
-      if (soloState.timerInterval) {
-        clearInterval(soloState.timerInterval);
-        soloState.timerInterval = null;
-      }
-    }
-
-    function updateTimerDisplay() {
-      const textEl = document.getElementById("game-timer-text");
-      const barEl = document.getElementById("game-timer-bar");
-      if (textEl) textEl.textContent = soloState.timeLeft.toFixed(1);
-      if (barEl) {
-        const pct = Math.max(0, Math.min(100, (soloState.timeLeft / soloState.timeLimit) * 100));
-        barEl.style.width = `${pct}%`;
-        if (pct < 25) {
-          barEl.className = "h-full bg-rose-500 transition-all duration-100";
-        } else if (pct < 50) {
-          barEl.className = "h-full bg-amber-400 transition-all duration-100";
-        } else {
-          barEl.className = "h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-100";
-        }
-      }
-    }
-
     window.submitAnswer = function () {
-      if (soloState.isAnswered || soloState.selectedAnode === null || soloState.selectedCathode === null) return;
+      if (soloState.answered || soloState.pausedForStage) return;
+      if (soloState.selectedAnode === null || soloState.selectedCathode === null) return;
+      clearInterval(soloState.timerId);
       evaluateSoloAnswer(false);
     };
 
     function evaluateSoloAnswer(isTimeout) {
-      soloState.isAnswered = true;
-      stopSoloTimer();
-
+      soloState.answered = true;
       const q = soloState.questions[soloState.currentIndex];
       const anodeOk = soloState.selectedAnode === q.anodeCorrect;
       const cathodeOk = soloState.selectedCathode === q.cathodeCorrect;
@@ -2923,10 +3043,10 @@
 
       let gained = 0;
       if (bothOk) {
-        soloState.correctCount += 1;
         soloState.combo += 1;
         soloState.maxCombo = Math.max(soloState.maxCombo, soloState.combo);
-        const speedBonus = Math.round((soloState.timeLeft / soloState.timeLimit) * 50);
+        soloState.correctCount += 1;
+        const speedBonus = Math.round(soloState.timeLeft * 2.5);
         const comboBonus = Math.min(50, (soloState.combo - 1) * 10);
         gained = 100 + speedBonus + comboBonus;
         soloState.score += gained;
@@ -2934,62 +3054,65 @@
       } else {
         soloState.combo = 0;
         SoundFX.wrong();
-        soloState.wrongHistory.push({
+        soloState.wrongItems.push({
           title: q.title,
           anodeCorrectText: q.anodeOptions[q.anodeCorrect],
           cathodeCorrectText: q.cathodeOptions[q.cathodeCorrect],
-          userAnodeText: isTimeout ? "逾時未作答" : (q.anodeOptions[soloState.selectedAnode] || "未選"),
-          userCathodeText: isTimeout ? "逾時未作答" : (q.cathodeOptions[soloState.selectedCathode] || "未選"),
           explanation: q.explanation
         });
       }
 
       document.getElementById("game-score-text").textContent = soloState.score;
-      renderSoloOptions();
+      const comboBadge = document.getElementById("game-combo-badge");
+      if (soloState.combo >= 2) {
+        comboBadge.textContent = `🔥 ${soloState.combo} 連勝`;
+        comboBadge.classList.remove("hidden");
+      } else {
+        comboBadge.classList.add("hidden");
+      }
 
-      // 手機版展開解析時微縮畫布高度，確保底部按鈕永遠在手機單頁內可見
+      renderSoloOptionButtons();
+
       const canvasWrap = document.getElementById("canvas-wrapper");
       if (canvasWrap) {
-        canvasWrap.className = "relative w-full h-16 sm:h-52 lg:h-60 my-1 sm:my-2 rounded-xl bg-slate-950/90 border border-slate-800 overflow-hidden transition-all duration-200";
+        canvasWrap.className = "relative w-full h-16 sm:h-48 lg:h-56 my-1 sm:my-2 rounded-xl bg-slate-950/90 border border-slate-800 overflow-hidden transition-all duration-200";
       }
 
-      const feedbackBox = document.getElementById("game-feedback-box");
-      const statusTitle = document.getElementById("feedback-status-title");
-      const pointsBadge = document.getElementById("feedback-points-badge");
-      const expText = document.getElementById("feedback-explanation-text");
+      const fbBox = document.getElementById("game-feedback-box");
+      const fbTitle = document.getElementById("feedback-status-title");
+      const fbPoints = document.getElementById("feedback-points-badge");
+      const fbExp = document.getElementById("feedback-explanation-text");
 
-      if (feedbackBox && statusTitle && pointsBadge && expText) {
-        feedbackBox.classList.remove("hidden");
-        if (bothOk) {
-          feedbackBox.className = "rounded-xl sm:rounded-2xl p-2 sm:p-3.5 border border-emerald-400/55 bg-emerald-950/75 text-xs shrink-0 max-h-24 sm:max-h-40 overflow-y-auto";
-          statusTitle.className = "font-black text-xs sm:text-sm text-emerald-300";
-          statusTitle.textContent = "✅ 雙極產物判斷完全正確！";
-          pointsBadge.className = "font-mono-tech font-black text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/25 text-emerald-200";
-          pointsBadge.textContent = `+${gained} 分`;
-        } else {
-          feedbackBox.className = "rounded-xl sm:rounded-2xl p-2 sm:p-3.5 border border-rose-400/55 bg-rose-950/75 text-xs shrink-0 max-h-24 sm:max-h-40 overflow-y-auto";
-          statusTitle.className = "font-black text-xs sm:text-sm text-rose-300";
-          statusTitle.textContent = isTimeout
-            ? "⏰ 時間到！未完成雙極產物判斷"
-            : `❌ 判斷有誤（正解：陽極 ${q.anodeOptions[q.anodeCorrect]}／陰極 ${q.cathodeOptions[q.cathodeCorrect]}）`;
-          pointsBadge.className = "font-mono-tech font-black text-[11px] px-2 py-0.5 rounded-md bg-rose-500/25 text-rose-200";
-          pointsBadge.textContent = "+0 分";
-        }
-        expText.textContent = q.explanation;
+      fbBox.classList.remove("hidden");
+      if (bothOk) {
+        fbBox.className = "rounded-xl sm:rounded-2xl p-2 sm:p-3.5 border border-emerald-400/55 bg-emerald-500/15 text-xs shrink-0 max-h-24 sm:max-h-40 overflow-y-auto";
+        fbTitle.textContent = "✅ 雙極產物判斷完全正確！";
+        fbTitle.className = "font-black text-xs sm:text-sm text-emerald-300";
+        fbPoints.textContent = `+${gained} 分`;
+      } else {
+        fbBox.className = "rounded-xl sm:rounded-2xl p-2 sm:p-3.5 border border-rose-400/55 bg-rose-500/15 text-xs shrink-0 max-h-24 sm:max-h-40 overflow-y-auto";
+        fbTitle.textContent = isTimeout
+          ? "⏰ 作答時間到！"
+          : anodeOk
+          ? "❌ 陽極正確，但陰極產物判斷錯誤"
+          : cathodeOk
+          ? "❌ 陰極正確，但陽極產物判斷錯誤"
+          : "❌ 陽極與陰極產物皆判斷錯誤";
+        fbTitle.className = "font-black text-xs sm:text-sm text-rose-300";
+        fbPoints.textContent = "+0 分";
       }
+      fbExp.textContent = q.explanation;
 
-      const submitBtn = document.getElementById("btn-submit-answer");
+      document.getElementById("btn-submit-answer").classList.add("hidden");
       const nextBtn = document.getElementById("btn-next-question");
-      if (submitBtn) submitBtn.classList.add("hidden");
-      if (nextBtn) {
-        nextBtn.classList.remove("hidden");
-        const isLast = soloState.currentIndex >= soloState.questions.length - 1;
-        nextBtn.textContent = isLast ? "🏁 查看實驗結算報告" : "繼續下一組電解槽實驗 ➜";
-      }
+      nextBtn.classList.remove("hidden");
+      nextBtn.textContent =
+        soloState.currentIndex + 1 >= soloState.questions.length
+          ? "🏁 查看本局實驗結算報告"
+          : "繼續下一組電解槽實驗 ➜";
     }
 
     window.nextQuestion = function () {
-      if (!soloState.isAnswered) return;
       SoundFX.click();
       soloState.currentIndex += 1;
       if (soloState.currentIndex >= soloState.questions.length) {
@@ -3000,38 +3123,41 @@
     };
 
     async function finishSoloGame() {
-      stopSoloTimer();
+      clearInterval(soloState.timerId);
+      soloState.active = false;
+
       const total = soloState.questions.length || 1;
       const accuracy = Math.round((soloState.correctCount / total) * 100);
 
-      const modeNames = {
-        standard: "標準隨機挑戰賽 (16 題)",
-        endurance: "全題庫耐力挑戰 (32 題)",
+      const modeLabels = {
+        standard: "標準隨機挑戰賽（16 題）",
+        endurance: "全題庫耐力挑戰（32 題）",
         lv1: "LV1 熔融態專項特訓",
-        lv2: "LV2 惰性水溶液專項特訓",
-        lv3: "LV3 活性電極專項特訓",
+        lv2: "LV2 惰性電極水溶液特訓",
+        lv3: "LV3 活性電極與電鍍特訓",
         lv4: "LV4 濃度與混合離子特訓"
       };
 
-      document.getElementById("result-mode-badge").textContent = modeNames[soloState.mode] || "實驗模擬結算";
+      document.getElementById("result-mode-badge").textContent = modeLabels[soloState.mode] || "實驗結算";
       document.getElementById("result-player-title").textContent = `🧑‍🔬 ${currentUsername} 的實驗結算報告`;
       document.getElementById("result-final-score").textContent = soloState.score;
       document.getElementById("result-accuracy").textContent = `${accuracy}%`;
       document.getElementById("result-max-combo").textContent = soloState.maxCombo;
 
-      const reviewList = document.getElementById("wrong-review-list");
-      if (reviewList) {
-        if (soloState.wrongHistory.length === 0) {
-          reviewList.innerHTML = '<div class="text-xs text-emerald-300 font-bold py-4 text-center">🎉 太強了！本局全數答對，沒有任何錯題！</div>';
+      const wrongListEl = document.getElementById("wrong-review-list");
+      if (wrongListEl) {
+        if (soloState.wrongItems.length === 0) {
+          wrongListEl.innerHTML = `<div class="text-xs text-emerald-300 font-bold py-4 text-center">🎉 太強了！本局全數答對，沒有任何錯題！</div>`;
         } else {
-          reviewList.innerHTML = soloState.wrongHistory
+          wrongListEl.innerHTML = soloState.wrongItems
             .map(
               (item, idx) => `
-              <div class="p-3 rounded-xl bg-slate-950/85 border border-rose-400/35 space-y-1.5 text-xs">
-                <div class="font-black text-white">${idx + 1}. ${escapeHtml(item.title)}</div>
-                <div class="text-[11px] text-rose-300">你的作答：陽極「${escapeHtml(item.userAnodeText)}」／陰極「${escapeHtml(item.userCathodeText)}」</div>
-                <div class="text-[11px] text-emerald-300 font-bold">標準答案：陽極「${escapeHtml(item.anodeCorrectText)}」／陰極「${escapeHtml(item.cathodeCorrectText)}」</div>
-                <p class="text-[11px] text-slate-300 leading-relaxed pt-0.5">${escapeHtml(item.explanation)}</p>
+              <div class="p-3 rounded-xl bg-slate-950/85 border border-rose-500/35 space-y-1">
+                <div class="text-xs font-black text-white">${idx + 1}. ${escapeHtml(item.title)}</div>
+                <div class="text-[11px] text-emerald-300 font-bold">
+                  正解：🔴 陽極「${escapeHtml(item.anodeCorrectText)}」｜🔵 陰極「${escapeHtml(item.cathodeCorrectText)}」
+                </div>
+                <p class="text-[11px] text-slate-300 leading-relaxed">${escapeHtml(item.explanation)}</p>
               </div>
             `
             )
@@ -3039,46 +3165,178 @@
         }
       }
 
-      await recordSoloScore(currentUsername, currentRoomCode, soloState.score, accuracy);
-      switchMainScreen("result");
+      switchMainScreen("screen-result");
+      await recordSoloScoreToProfile(soloState.score, accuracy);
     }
 
-    async function recordSoloScore(username, roomCode, newScore, accuracy) {
-      if (!username) return;
-      const profileId = `${roomCode}__${username}`;
-      const existing = getMergedSoloProfilesMap()[profileId] || {
-        id: profileId,
-        username,
-        roomCode,
-        bestScore: 0,
-        bestAccuracy: 0,
-        gamesPlayed: 0
-      };
-
-      const updated = {
-        id: profileId,
-        username,
-        roomCode,
-        bestScore: Math.max(Number(existing.bestScore) || 0, Number(newScore) || 0),
-        bestAccuracy: Math.max(Number(existing.bestAccuracy) || 0, Number(accuracy) || 0),
-        gamesPlayed: (Number(existing.gamesPlayed) || 0) + 1,
-        updatedAt: Date.now()
-      };
-
-      localSoloProfilesMap[profileId] = updated;
-      saveLocalProfilesMap();
-
-      if (isCloudConnected && db) {
-        try {
-          await setDoc(
-            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_SOLO_SCORES, profileId),
-            updated
-          );
-        } catch (e) {}
+    // ==================== 4. 寫實電解槽動態 Canvas 引擎 ====================
+    function resizeElectroCanvas() {
+      const canvas = document.getElementById("electro-canvas");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
       }
     }
 
-    // ==================== 口訣與中途退出彈窗 ====================
+    function renderLabAnimationLoop() {
+      const canvas = document.getElementById("electro-canvas");
+      const gameScreen = document.getElementById("screen-game");
+      if (canvas && gameScreen && !gameScreen.classList.contains("hidden")) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          (Math.abs(canvas.width - rect.width * dpr) > 2 || Math.abs(canvas.height - rect.height * dpr) > 2)
+        ) {
+          canvas.width = Math.round(rect.width * dpr);
+          canvas.height = Math.round(rect.height * dpr);
+        }
+
+        const ctx = canvas.getContext("2d");
+        const w = canvas.width;
+        const h = canvas.height;
+        if (ctx && w > 0 && h > 0) {
+          ctx.clearRect(0, 0, w, h);
+
+          const q = soloState.questions[soloState.currentIndex] || QUESTION_BANK[0];
+          const cx = w * 0.5;
+          const psuW = w * 0.28;
+          const psuH = h * 0.16;
+          const psuX = cx - psuW / 2;
+          const psuY = h * 0.05;
+
+          // 直流電源供應器
+          ctx.fillStyle = "#0f172a";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 2 * dpr;
+          ctx.beginPath();
+          ctx.roundRect(psuX, psuY, psuW, psuH, 6 * dpr);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#e2e8f0";
+          ctx.font = `bold ${Math.max(10, Math.round(11 * dpr))}px "JetBrains Mono", sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("DC POWER", cx, psuY + psuH * 0.5);
+
+          // 電解槽玻璃容器
+          const tankW = w * 0.56;
+          const tankH = h * 0.62;
+          const tankX = cx - tankW / 2;
+          const tankY = h * 0.31;
+
+          // 電解液填充
+          const liqTop = tankY + tankH * 0.18;
+          const liqH = tankH * 0.82;
+          ctx.fillStyle = q.solutionColor || "rgba(56, 189, 248, 0.25)";
+          ctx.fillRect(tankX, liqTop, tankW, liqH);
+
+          // 玻璃外框
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.6)";
+          ctx.lineWidth = 2.2 * dpr;
+          ctx.beginPath();
+          ctx.moveTo(tankX, tankY);
+          ctx.lineTo(tankX, tankY + tankH);
+          ctx.lineTo(tankX + tankW, tankY + tankH);
+          ctx.lineTo(tankX + tankW, tankY);
+          ctx.stroke();
+
+          // 陽極 (+) 左側 & 陰極 (-) 右側
+          const anodeX = tankX + tankW * 0.28;
+          const cathodeX = tankX + tankW * 0.72;
+          const rodW = Math.max(8 * dpr, tankW * 0.065);
+          const rodTop = tankY - h * 0.03;
+          const rodH = tankH * 0.82;
+
+          // 導線連線
+          ctx.strokeStyle = "#f472b6";
+          ctx.lineWidth = 2 * dpr;
+          ctx.beginPath();
+          ctx.moveTo(psuX + psuW * 0.2, psuY + psuH);
+          ctx.lineTo(psuX + psuW * 0.2, rodTop - 4 * dpr);
+          ctx.lineTo(anodeX, rodTop - 4 * dpr);
+          ctx.lineTo(anodeX, rodTop);
+          ctx.stroke();
+
+          ctx.strokeStyle = "#22d3ee";
+          ctx.beginPath();
+          ctx.moveTo(psuX + psuW * 0.8, psuY + psuH);
+          ctx.lineTo(psuX + psuW * 0.8, rodTop - 4 * dpr);
+          ctx.lineTo(cathodeX, rodTop - 4 * dpr);
+          ctx.lineTo(cathodeX, rodTop);
+          ctx.stroke();
+
+          // 繪製陽極棒
+          ctx.fillStyle = "#64748b";
+          ctx.fillRect(anodeX - rodW / 2, rodTop, rodW, rodH);
+
+          // 繪製陰極棒
+          ctx.fillStyle = "#64748b";
+          ctx.fillRect(cathodeX - rodW / 2, rodTop, rodW, rodH);
+
+          // 作答後呈現金屬析出層與氣泡反應
+          if (soloState.answered) {
+            if (q.cathodeDeposit) {
+              labDepositThickness = Math.min(4 * dpr, labDepositThickness + 0.08 * dpr);
+              ctx.fillStyle = q.cathodeDeposit;
+              ctx.fillRect(
+                cathodeX - rodW / 2 - labDepositThickness,
+                liqTop + 4 * dpr,
+                rodW + labDepositThickness * 2,
+                rodTop + rodH - liqTop - 4 * dpr
+              );
+            }
+
+            if (q.anodeBubble && Math.random() < 0.35) {
+              labBubbles.push({
+                x: anodeX + (Math.random() - 0.5) * rodW * 1.8,
+                y: rodTop + rodH * (0.3 + Math.random() * 0.65),
+                r: (2 + Math.random() * 2.5) * dpr,
+                vy: (0.8 + Math.random() * 1.1) * dpr,
+                color: q.anodeBubble
+              });
+            }
+            if (q.cathodeBubble && Math.random() < 0.35) {
+              labBubbles.push({
+                x: cathodeX + (Math.random() - 0.5) * rodW * 1.8,
+                y: rodTop + rodH * (0.3 + Math.random() * 0.65),
+                r: (2 + Math.random() * 2.5) * dpr,
+                vy: (0.8 + Math.random() * 1.1) * dpr,
+                color: q.cathodeBubble
+              });
+            }
+          }
+
+          for (let i = labBubbles.length - 1; i >= 0; i--) {
+            const b = labBubbles[i];
+            b.y -= b.vy;
+            if (b.y < liqTop) {
+              labBubbles.splice(i, 1);
+              continue;
+            }
+            ctx.fillStyle = b.color;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // 極性標籤
+          ctx.font = `bold ${Math.max(10, Math.round(11 * dpr))}px "Noto Sans TC", sans-serif`;
+          ctx.fillStyle = "#f472b6";
+          ctx.fillText("陽極 (+)", anodeX - rodW * 2.1, liqTop + liqH * 0.5);
+          ctx.fillStyle = "#22d3ee";
+          ctx.fillText("陰極 (-)", cathodeX + rodW * 2.1, liqTop + liqH * 0.5);
+        }
+      }
+      requestAnimationFrame(renderLabAnimationLoop);
+    }
+
+    // ==================== 5. 口訣表與退出確認彈窗 ====================
     window.openFormulaModal = function () {
       SoundFX.click();
       document.getElementById("modal-formula").classList.remove("hidden");
@@ -3102,218 +3360,33 @@
     window.confirmQuitSoloGame = function () {
       SoundFX.click();
       document.getElementById("modal-quit-confirm").classList.add("hidden");
-      stopSoloTimer();
-      switchMainScreen("home");
+      backToHome();
     };
 
-    // ==================== 寫實電解槽動態 Canvas 引擎 ====================
-    const bubblesPool = [];
-    const electronsPool = [];
-    for (let i = 0; i < 28; i++) {
-      bubblesPool.push({
-        pole: i % 2 === 0 ? "anode" : "cathode",
-        xOffset: (Math.random() - 0.5) * 18,
-        yProgress: Math.random(),
-        radius: 1.5 + Math.random() * 2.5,
-        speed: 0.005 + Math.random() * 0.008
-      });
-    }
-    for (let i = 0; i < 14; i++) {
-      electronsPool.push({ progress: i / 14 });
-    }
-
-    function resizeElectroCanvas() {
-      const canvas = document.getElementById("electro-canvas");
-      const wrap = document.getElementById("canvas-wrapper");
-      if (!canvas || !wrap) return;
-      const rect = wrap.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        canvas.width = rect.width;
-        canvas.height = rect.height;
-      }
-    }
-
-    function renderLabAnimationLoop() {
-      const gameScreen = document.getElementById("screen-game");
-      const canvas = document.getElementById("electro-canvas");
-      if (gameScreen && !gameScreen.classList.contains("hidden") && canvas) {
-        const wrap = document.getElementById("canvas-wrapper");
-        if (wrap && (canvas.width !== Math.floor(wrap.clientWidth) || canvas.height !== Math.floor(wrap.clientHeight))) {
-          if (wrap.clientWidth > 0 && wrap.clientHeight > 0) {
-            canvas.width = wrap.clientWidth;
-            canvas.height = wrap.clientHeight;
-          }
-        }
-
-        const w = canvas.width;
-        const h = canvas.height;
-        const ctx = canvas.getContext("2d");
-        if (ctx && w > 0 && h > 0) {
-          ctx.clearRect(0, 0, w, h);
-          const q = soloState.questions[soloState.currentIndex] || QUESTION_BANK[0];
-
-          const cx = w / 2;
-          const topWireY = Math.max(14, h * 0.14);
-          const beakerTop = Math.max(32, h * 0.32);
-          const beakerBottom = h - Math.max(10, h * 0.08);
-          const beakerLeft = cx - Math.min(130, w * 0.34);
-          const beakerRight = cx + Math.min(130, w * 0.34);
-          const liquidTop = beakerTop + (beakerBottom - beakerTop) * 0.18;
-
-          const anodeX = cx - (beakerRight - beakerLeft) * 0.36;
-          const cathodeX = cx + (beakerRight - beakerLeft) * 0.36;
-          const plateW = Math.max(10, Math.min(16, w * 0.035));
-          const plateTop = topWireY + 12;
-          const plateBottom = beakerBottom - (beakerBottom - liquidTop) * 0.16;
-
-          // 1. 溶液填充
-          ctx.fillStyle = q.solutionColor || "rgba(56, 189, 248, 0.25)";
-          ctx.fillRect(beakerLeft + 2, liquidTop, beakerRight - beakerLeft - 4, beakerBottom - liquidTop - 2);
-
-          // 液面波紋線
-          ctx.strokeStyle = "rgba(125, 211, 252, 0.55)";
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(beakerLeft + 2, liquidTop);
-          ctx.lineTo(beakerRight - 2, liquidTop);
-          ctx.stroke();
-
-          // 2. 導線與直流電源
-          ctx.strokeStyle = "#64748b";
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(anodeX, plateTop);
-          ctx.lineTo(anodeX, topWireY);
-          ctx.lineTo(cx - 24, topWireY);
-          ctx.moveTo(cx + 24, topWireY);
-          ctx.lineTo(cathodeX, topWireY);
-          ctx.lineTo(cathodeX, plateTop);
-          ctx.stroke();
-
-          // 電源符號 (+ / -)
-          ctx.strokeStyle = "#f472b6";
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.moveTo(cx - 10, topWireY - 9);
-          ctx.lineTo(cx - 10, topWireY + 9);
-          ctx.stroke();
-
-          ctx.strokeStyle = "#22d3ee";
-          ctx.lineWidth = 3;
-          ctx.beginPath();
-          ctx.moveTo(cx + 10, topWireY - 5);
-          ctx.lineTo(cx + 10, topWireY + 5);
-          ctx.stroke();
-
-          ctx.font = "bold 10px JetBrains Mono, monospace";
-          ctx.fillStyle = "#f472b6";
-          ctx.fillText("+", cx - 22, topWireY - 4);
-          ctx.fillStyle = "#22d3ee";
-          ctx.fillText("-", cx + 16, topWireY - 4);
-
-          // 電子流粒子動畫（陽極 -> 電源 -> 陰極）
-          ctx.fillStyle = "#fde047";
-          electronsPool.forEach((ep) => {
-            ep.progress = (ep.progress + 0.008) % 1;
-            const ex = anodeX + (cathodeX - anodeX) * ep.progress;
-            if (Math.abs(ex - cx) > 14) {
-              ctx.beginPath();
-              ctx.arc(ex, topWireY, 2, 0, Math.PI * 2);
-              ctx.fill();
-            }
-          });
-
-          // 3. 陽極板與陰極板
-          const isActiveAnode = q.level === "lv3" && !q.electrode.startsWith("石墨") && !q.electrode.startsWith("鉑");
-          ctx.fillStyle = isActiveAnode ? "#d97706" : "#475569";
-          ctx.fillRect(anodeX - plateW / 2, plateTop, plateW, plateBottom - plateTop);
-          ctx.strokeStyle = "#f472b6";
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(anodeX - plateW / 2, plateTop, plateW, plateBottom - plateTop);
-
-          ctx.fillStyle = "#475569";
-          ctx.fillRect(cathodeX - plateW / 2, plateTop, plateW, plateBottom - plateTop);
-          ctx.strokeStyle = "#22d3ee";
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(cathodeX - plateW / 2, plateTop, plateW, plateBottom - plateTop);
-
-          // 陰極金屬析出物繪製
-          if (q.cathodeDeposit) {
-            ctx.fillStyle = q.cathodeDeposit;
-            const depTop = liquidTop + 4;
-            ctx.fillRect(cathodeX - plateW / 2 - 2.5, depTop, plateW + 5, plateBottom - depTop + 2);
-          }
-
-          // 4. 氣泡上升動畫
-          bubblesPool.forEach((b) => {
-            b.yProgress += b.speed;
-            if (b.yProgress > 1) b.yProgress = 0;
-            const by = plateBottom - (plateBottom - liquidTop - 3) * b.yProgress;
-
-            if (b.pole === "anode" && q.anodeBubble) {
-              ctx.fillStyle = q.anodeBubble;
-              ctx.beginPath();
-              ctx.arc(anodeX + b.xOffset, by, b.radius, 0, Math.PI * 2);
-              ctx.fill();
-            } else if (b.pole === "cathode" && q.cathodeBubble) {
-              ctx.fillStyle = q.cathodeBubble;
-              ctx.beginPath();
-              ctx.arc(cathodeX + b.xOffset, by, b.radius, 0, Math.PI * 2);
-              ctx.fill();
-            }
-          });
-
-          // 5. 燒杯外框
-          ctx.strokeStyle = "rgba(203, 213, 225, 0.7)";
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.moveTo(beakerLeft, beakerTop);
-          ctx.lineTo(beakerLeft, beakerBottom);
-          ctx.lineTo(beakerRight, beakerBottom);
-          ctx.lineTo(beakerRight, beakerTop);
-          ctx.stroke();
-
-          // 極性標籤
-          ctx.font = "bold 11px Noto Sans TC, sans-serif";
-          ctx.fillStyle = "#f9a8d4";
-          ctx.textAlign = "center";
-          ctx.fillText("陽極 (+)", anodeX, beakerTop - 5);
-          ctx.fillStyle = "#67e8f9";
-          ctx.fillText("陰極 (-)", cathodeX, beakerTop - 5);
-        }
-      }
-      requestAnimationFrame(renderLabAnimationLoop);
-    }
-
-    // ==================== Kahoot 即時同步競技場完整邏輯 ====================
+    // ==================== 6. Kahoot 即時同步競技場完整系統 ====================
     function createEmptyKahootSession(roomCode) {
       return {
         roomCode,
-        status: "lobby",
+        phase: "lobby", // 'lobby' | 'question' | 'reveal' | 'podium'
         questionCount: 8,
         questionDuration: 20,
-        questions: [],
         currentIndex: 0,
-        questionStartedAt: 0,
-        interruptedNoticeAt: 0,
-        players: {}
+        questionStartTime: 0,
+        questions: [],
+        players: {},
+        interruptedAt: 0,
+        updatedAt: Date.now()
       };
     }
 
-    function ensureLocalKahootSession(roomCode) {
-      if (!kahootState.session || kahootState.session.roomCode !== roomCode) {
-        kahootState.session = createEmptyKahootSession(roomCode);
-      }
-      return kahootState.session;
-    }
-
-    async function persistKahootSession(sessionObj) {
-      kahootState.session = sessionObj;
-      if (isCloudConnected && db && sessionObj && sessionObj.roomCode) {
+    async function persistKahootSession() {
+      if (!kahootSession) return;
+      kahootSession.updatedAt = Date.now();
+      if (isCloudConnected && db) {
         try {
           await setDoc(
-            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, sessionObj.roomCode),
-            sessionObj
+            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, kahootSession.roomCode),
+            kahootSession
           );
         } catch (e) {}
       }
@@ -3324,540 +3397,482 @@
       if (!ensureIdentityBeforePlay()) return;
       SoundFX.click();
 
-      kahootState.isHostAuthenticated = false;
-      kahootState.selectedAnode = null;
-      kahootState.selectedCathode = null;
-      kahootState.hasSubmittedCurrent = false;
+      isKahootHostVerified = false;
+      document.getElementById("kahoot-host-auth-box").classList.remove("hidden");
+      document.getElementById("kahoot-host-controls-box").classList.add("hidden");
+      document.getElementById("kahoot-host-auth-error").classList.add("hidden");
+      document.getElementById("kahoot-host-pwd-input").value = "";
 
-      const pwdInput = document.getElementById("kahoot-host-pwd-input");
-      const authErr = document.getElementById("kahoot-host-auth-error");
-      if (pwdInput) pwdInput.value = "";
-      if (authErr) authErr.classList.add("hidden");
-
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      if (!sess.players) sess.players = {};
-      if (!sess.players[currentUsername]) {
-        sess.players[currentUsername] = {
-          username: currentUsername,
-          isBot: false,
-          score: 0,
-          streak: 0,
-          lastGain: 0,
-          answeredIndex: -1,
-          lastCorrect: false
-        };
+      if (!kahootSession || kahootSession.roomCode !== currentRoomCode) {
+        kahootSession = createEmptyKahootSession(currentRoomCode);
       }
 
-      switchMainScreen("kahoot");
-      await persistKahootSession(sess);
+      kahootSession.players[currentUsername] = {
+        username: currentUsername,
+        score: kahootSession.players[currentUsername]?.score || 0,
+        streak: kahootSession.players[currentUsername]?.streak || 0,
+        lastRoundPoints: 0,
+        answeredIndex: -1,
+        isBot: false
+      };
+
+      switchMainScreen("screen-kahoot");
+      subscribeKahootRoomSession(currentRoomCode);
+      await persistKahootSession();
     };
 
-    window.leaveKahootArena = async function (silent) {
-      if (!silent) SoundFX.click();
-      stopKahootQuestionTimer();
-      kahootState.isHostAuthenticated = false;
-      switchMainScreen("home");
+    window.leaveKahootArena = async function (silent = false) {
+      clearInterval(kahootTimerId);
+      if (kahootSession && currentUsername && kahootSession.players[currentUsername]) {
+        delete kahootSession.players[currentUsername];
+        if (isCloudConnected && db) {
+          try {
+            await setDoc(
+              doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, kahootSession.roomCode),
+              kahootSession
+            );
+          } catch (e) {}
+        }
+      }
+      if (unsubscribeKahootSession) {
+        unsubscribeKahootSession();
+        unsubscribeKahootSession = null;
+      }
+      if (!silent) {
+        SoundFX.click();
+        switchMainScreen("screen-home");
+        renderAllLeaderboards();
+      }
     };
 
     window.verifyKahootHostPassword = function () {
       SoundFX.click();
       const input = document.getElementById("kahoot-host-pwd-input");
-      const errEl = document.getElementById("kahoot-host-auth-error");
+      const err = document.getElementById("kahoot-host-auth-error");
       const entered = input ? input.value.trim() : "";
       const savedPwd = safeGetStorage(STORAGE_ADMIN_PWD_KEY) || DEFAULT_ADMIN_PWD;
 
-      if (entered === savedPwd) {
-        kahootState.isHostAuthenticated = true;
-        if (errEl) errEl.classList.add("hidden");
-        if (input) input.value = "";
-        SoundFX.correct();
-        showToast("已驗證主持人控制權！", "🎛️");
-        renderKahootUI();
-      } else {
-        if (errEl) errEl.classList.remove("hidden");
+      if (entered !== savedPwd) {
+        if (err) err.classList.remove("hidden");
         SoundFX.wrong();
+        return;
       }
+
+      isKahootHostVerified = true;
+      if (err) err.classList.add("hidden");
+      document.getElementById("kahoot-host-auth-box").classList.add("hidden");
+      document.getElementById("kahoot-host-controls-box").classList.remove("hidden");
+      SoundFX.correct();
+      renderKahootUI();
+      showToast("已驗證主持人控制權！", "🎛️");
     };
 
     window.setKahootQuestionCount = async function (count) {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified) return;
       SoundFX.click();
-      kahootState.selectedQuestionCount = count;
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      sess.questionCount = count;
-      await persistKahootSession(sess);
+      kahootConfigCount = count;
+      [8, 12, 16].forEach((n) => {
+        const btn = document.getElementById(`kahoot-qcount-${n}`);
+        if (btn) {
+          btn.className =
+            n === count
+              ? "py-2 rounded-xl bg-fuchsia-500 text-white font-black text-xs"
+              : "py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs";
+        }
+      });
+      if (kahootSession) {
+        kahootSession.questionCount = count;
+        await persistKahootSession();
+      }
     };
 
     window.setKahootQuestionDuration = async function (sec) {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified) return;
       const clamped = Math.max(15, Math.min(30, Number(sec) || 20));
-      kahootState.selectedDuration = clamped;
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      sess.questionDuration = clamped;
-      await persistKahootSession(sess);
+      kahootConfigDuration = clamped;
+      const label = document.getElementById("kahoot-duration-label");
+      const slider = document.getElementById("kahoot-duration-slider");
+      if (label) label.textContent = `${clamped} 秒`;
+      if (slider) slider.value = String(clamped);
+
+      if (kahootSession) {
+        kahootSession.questionDuration = clamped;
+        await persistKahootSession();
+      }
     };
 
     window.addKahootPracticeBots = async function () {
+      if (!kahootSession) return;
       SoundFX.click();
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      if (!sess.players) sess.players = {};
-      const botNames = ["🤖 模擬同學_法拉第", "🤖 模擬同學_能斯特", "🤖 模擬同學_戴維", "🤖 模擬同學_阿瑞尼斯"];
-      let added = 0;
+      const botNames = ["🤖 模擬同學-法拉第", "🤖 模擬同學-能斯特", "🤖 模擬同學-伏打", "🤖 模擬同學-戴維"];
       botNames.forEach((bName) => {
-        if (!sess.players[bName] && added < 3) {
-          sess.players[bName] = {
+        if (!kahootSession.players[bName]) {
+          kahootSession.players[bName] = {
             username: bName,
-            isBot: true,
             score: 0,
             streak: 0,
-            lastGain: 0,
+            lastRoundPoints: 0,
             answeredIndex: -1,
-            lastCorrect: false
+            isBot: true
           };
-          added += 1;
         }
       });
-      await persistKahootSession(sess);
-      showToast("已加入模擬同學進行同步競技練習！", "🤖");
+      await persistKahootSession();
+      showToast("已加入模擬同學一起練習！", "🤖");
     };
 
     window.requestClearKahootPlayers = function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified) return;
       SoundFX.click();
       document.getElementById("kahoot-clear-players-confirm").classList.remove("hidden");
     };
 
     window.cancelClearKahootPlayers = function () {
+      SoundFX.click();
       document.getElementById("kahoot-clear-players-confirm").classList.add("hidden");
     };
 
     window.confirmClearKahootPlayers = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
       document.getElementById("kahoot-clear-players-confirm").classList.add("hidden");
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      sess.players = {};
-      await persistKahootSession(sess);
-      showToast("已清空目前參加即時競技場的同學名單！", "🧹");
+      kahootSession.players = {};
+      await persistKahootSession();
+      showToast("已清空目前房間即時競技場參加同學", "🧹");
     };
 
     window.removeSingleKahootPlayer = async function (targetName) {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      if (sess.players && sess.players[targetName]) {
-        delete sess.players[targetName];
-        await persistKahootSession(sess);
-      }
+      delete kahootSession.players[targetName];
+      await persistKahootSession();
     };
 
     window.hostStartKahootMatch = async function () {
-      if (!kahootState.isHostAuthenticated) return;
-      SoundFX.click();
+      if (!isKahootHostVerified || !kahootSession) return;
+      SoundFX.stage();
 
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      if (!sess.players) sess.players = {};
-      if (Object.keys(sess.players).length === 0 && currentUsername) {
-        sess.players[currentUsername] = {
-          username: currentUsername,
-          isBot: false,
-          score: 0,
-          streak: 0,
-          lastGain: 0,
-          answeredIndex: -1,
-          lastCorrect: false
-        };
-      }
+      const selectedQuestions = shuffleArray(QUESTION_BANK)
+        .slice(0, kahootConfigCount)
+        .map(prepareRandomizedQuestion);
 
-      const count = kahootState.selectedQuestionCount || 8;
-      const duration = kahootState.selectedDuration || 20;
-      const deck = shuffleArray(QUESTION_BANK).slice(0, count).map(prepareRandomizedQuestion);
-
-      Object.values(sess.players).forEach((p) => {
-        p.score = 0;
-        p.streak = 0;
-        p.lastGain = 0;
-        p.answeredIndex = -1;
-        p.lastCorrect = false;
+      Object.keys(kahootSession.players).forEach((uname) => {
+        kahootSession.players[uname].score = 0;
+        kahootSession.players[uname].streak = 0;
+        kahootSession.players[uname].lastRoundPoints = 0;
+        kahootSession.players[uname].answeredIndex = -1;
       });
 
-      sess.status = "question";
-      sess.questionCount = count;
-      sess.questionDuration = duration;
-      sess.questions = deck;
-      sess.currentIndex = 0;
-      sess.questionStartedAt = Date.now();
-      sess.interruptedNoticeAt = 0;
+      kahootSession.phase = "question";
+      kahootSession.questionCount = kahootConfigCount;
+      kahootSession.questionDuration = kahootConfigDuration;
+      kahootSession.questions = selectedQuestions;
+      kahootSession.currentIndex = 0;
+      kahootSession.questionStartTime = Date.now();
+      kahootSession.interruptedAt = 0;
 
-      kahootState.selectedAnode = null;
-      kahootState.selectedCathode = null;
-      kahootState.hasSubmittedCurrent = false;
+      kahootSelectedAnode = null;
+      kahootSelectedCathode = null;
+      kahootHasSubmittedCurrent = false;
 
-      simulateBotsForQuestion(sess, 0);
-      await persistKahootSession(sess);
+      simulateBotsForCurrentKahootQuestion();
+      await persistKahootSession();
     };
 
-    function simulateBotsForQuestion(sess, qIdx) {
-      if (!sess || !sess.players) return;
-      const duration = sess.questionDuration || 20;
-      Object.values(sess.players).forEach((p) => {
+    function simulateBotsForCurrentKahootQuestion() {
+      if (!kahootSession || kahootSession.phase !== "question") return;
+      const idx = kahootSession.currentIndex;
+      const dur = kahootSession.questionDuration || 20;
+
+      Object.values(kahootSession.players).forEach((p) => {
         if (!p.isBot) return;
-        const isCorrect = Math.random() < 0.72;
-        const usedSec = 2 + Math.random() * (duration * 0.65);
-        const remainRatio = Math.max(0.1, (duration - usedSec) / duration);
-        if (isCorrect) {
+        const correct = Math.random() < 0.72;
+        const fakeTimeLeft = dur * (0.25 + Math.random() * 0.65);
+        if (correct) {
           p.streak = (p.streak || 0) + 1;
-          const gain = Math.round(500 + remainRatio * 500 + Math.min(200, (p.streak - 1) * 50));
-          p.score = (p.score || 0) + gain;
-          p.lastGain = gain;
-          p.lastCorrect = true;
+          const speedBonus = Math.round((fakeTimeLeft / dur) * 50);
+          const streakBonus = Math.min(40, (p.streak - 1) * 10);
+          const pts = 100 + speedBonus + streakBonus;
+          p.lastRoundPoints = pts;
+          p.score = (p.score || 0) + pts;
         } else {
           p.streak = 0;
-          p.lastGain = 0;
-          p.lastCorrect = false;
+          p.lastRoundPoints = 0;
         }
-        p.answeredIndex = qIdx;
+        p.answeredIndex = idx;
       });
     }
 
     window.selectKahootOption = function (pole, idx) {
-      if (kahootState.hasSubmittedCurrent) return;
+      if (kahootHasSubmittedCurrent) return;
       SoundFX.click();
-      if (pole === "anode") kahootState.selectedAnode = idx;
-      else kahootState.selectedCathode = idx;
+      if (pole === "anode") kahootSelectedAnode = idx;
+      else kahootSelectedCathode = idx;
       renderKahootQuestionOptions();
 
       const btn = document.getElementById("btn-kahoot-submit");
-      if (btn && kahootState.selectedAnode !== null && kahootState.selectedCathode !== null) {
+      if (btn && kahootSelectedAnode !== null && kahootSelectedCathode !== null) {
         btn.disabled = false;
-        btn.className = "w-full py-3 rounded-2xl bg-gradient-to-r from-fuchsia-500 to-cyan-400 text-slate-950 font-black text-sm shadow-lg transition";
-        btn.textContent = "⚡ 鎖定雙極產物並送出搶答！";
+        btn.className =
+          "w-full py-3 rounded-2xl bg-gradient-to-r from-fuchsia-500 to-cyan-400 text-slate-950 font-black text-sm shadow-lg transition";
+        btn.textContent = "⚡ 鎖定並送出本題答案";
       }
     };
 
     window.submitKahootAnswer = async function () {
-      if (kahootState.hasSubmittedCurrent) return;
-      if (kahootState.selectedAnode === null || kahootState.selectedCathode === null) return;
+      if (!kahootSession || kahootSession.phase !== "question") return;
+      if (kahootHasSubmittedCurrent) return;
+      if (kahootSelectedAnode === null || kahootSelectedCathode === null) return;
 
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      if (sess.status !== "question") return;
-      const q = sess.questions[sess.currentIndex];
-      if (!q) return;
+      kahootHasSubmittedCurrent = true;
+      const q = kahootSession.questions[kahootSession.currentIndex];
+      const dur = kahootSession.questionDuration || 20;
+      const elapsedSec = (Date.now() - (kahootSession.questionStartTime || Date.now())) / 1000;
+      const timeLeft = Math.max(0, dur - elapsedSec);
 
-      kahootState.hasSubmittedCurrent = true;
-      const duration = sess.questionDuration || 20;
-      const elapsedSec = Math.max(0, (Date.now() - (sess.questionStartedAt || Date.now())) / 1000);
-      const remainRatio = Math.max(0, Math.min(1, (duration - elapsedSec) / duration));
+      const isCorrect =
+        kahootSelectedAnode === q.anodeCorrect && kahootSelectedCathode === q.cathodeCorrect;
 
-      const bothOk =
-        kahootState.selectedAnode === q.anodeCorrect &&
-        kahootState.selectedCathode === q.cathodeCorrect;
+      const me = kahootSession.players[currentUsername] || {
+        username: currentUsername,
+        score: 0,
+        streak: 0,
+        lastRoundPoints: 0,
+        answeredIndex: -1,
+        isBot: false
+      };
 
-      if (!sess.players[currentUsername]) {
-        sess.players[currentUsername] = {
-          username: currentUsername,
-          isBot: false,
-          score: 0,
-          streak: 0,
-          lastGain: 0,
-          answeredIndex: -1,
-          lastCorrect: false
-        };
-      }
-
-      const me = sess.players[currentUsername];
-      if (bothOk) {
+      if (isCorrect) {
         me.streak = (me.streak || 0) + 1;
-        const gain = Math.round(500 + remainRatio * 500 + Math.min(200, (me.streak - 1) * 50));
-        me.score = (me.score || 0) + gain;
-        me.lastGain = gain;
-        me.lastCorrect = true;
+        const speedBonus = Math.round((timeLeft / dur) * 50);
+        const streakBonus = Math.min(40, (me.streak - 1) * 10);
+        const pts = 100 + speedBonus + streakBonus;
+        me.lastRoundPoints = pts;
+        me.score = (me.score || 0) + pts;
         SoundFX.correct();
       } else {
         me.streak = 0;
-        me.lastGain = 0;
-        me.lastCorrect = false;
+        me.lastRoundPoints = 0;
         SoundFX.wrong();
       }
-      me.answeredIndex = sess.currentIndex;
+      me.answeredIndex = kahootSession.currentIndex;
+      kahootSession.players[currentUsername] = me;
 
-      // 若全場皆已交卷且本機為主持人，自動進入揭曉階段
-      const allPlayers = Object.values(sess.players);
-      const allDone = allPlayers.length > 0 && allPlayers.every((p) => p.answeredIndex === sess.currentIndex);
-      if (allDone && kahootState.isHostAuthenticated) {
-        sess.status = "reveal";
+      const allPlayers = Object.values(kahootSession.players);
+      const allDone =
+        allPlayers.length > 0 && allPlayers.every((p) => p.answeredIndex === kahootSession.currentIndex);
+      if (allDone && isKahootHostVerified) {
+        kahootSession.phase = "reveal";
       }
 
-      await persistKahootSession(sess);
+      await persistKahootSession();
     };
 
     window.hostForceRevealKahoot = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      sess.status = "reveal";
-      await persistKahootSession(sess);
+      kahootSession.phase = "reveal";
+      await persistKahootSession();
     };
 
     window.hostNextKahootQuestion = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      const nextIdx = (sess.currentIndex || 0) + 1;
-
-      if (nextIdx >= (sess.questions || []).length) {
-        await finalizeKahootPodium(sess);
+      const nextIdx = kahootSession.currentIndex + 1;
+      if (nextIdx >= kahootSession.questions.length) {
+        await finalizeKahootPodium();
         return;
       }
 
-      sess.currentIndex = nextIdx;
-      sess.status = "question";
-      sess.questionStartedAt = Date.now();
-      kahootState.selectedAnode = null;
-      kahootState.selectedCathode = null;
-      kahootState.hasSubmittedCurrent = false;
+      kahootSession.phase = "question";
+      kahootSession.currentIndex = nextIdx;
+      kahootSession.questionStartTime = Date.now();
+      Object.values(kahootSession.players).forEach((p) => {
+        p.lastRoundPoints = 0;
+      });
 
-      simulateBotsForQuestion(sess, nextIdx);
-      await persistKahootSession(sess);
+      kahootSelectedAnode = null;
+      kahootSelectedCathode = null;
+      kahootHasSubmittedCurrent = false;
+
+      simulateBotsForCurrentKahootQuestion();
+      await persistKahootSession();
     };
 
-    async function finalizeKahootPodium(sess) {
-      sess.status = "podium";
-      const sorted = Object.values(sess.players || {}).sort((a, b) => (b.score || 0) - (a.score || 0));
+    async function finalizeKahootPodium() {
+      if (!kahootSession) return;
+      kahootSession.phase = "podium";
 
+      const sorted = Object.values(kahootSession.players).sort((a, b) => (b.score || 0) - (a.score || 0));
       for (let i = 0; i < sorted.length; i++) {
         const p = sorted[i];
-        if (p.isBot) continue;
-        await recordKahootScore(p.username, sess.roomCode, p.score || 0, i === 0);
+        await recordKahootScoreToProfile(p.username, kahootSession.roomCode, p.score || 0, i === 0);
       }
 
-      await persistKahootSession(sess);
+      await persistKahootSession();
       renderAllLeaderboards();
     }
 
-    async function recordKahootScore(username, roomCode, newScore, isWinner) {
-      if (!username) return;
-      const profileId = `${roomCode}__${username}`;
-      const existing = getMergedKahootProfilesMap()[profileId] || {
-        id: profileId,
-        username,
-        roomCode,
-        bestScore: 0,
-        gamesPlayed: 0,
-        wins: 0
-      };
-
-      const updated = {
-        id: profileId,
-        username,
-        roomCode,
-        bestScore: Math.max(Number(existing.bestScore) || 0, Number(newScore) || 0),
-        gamesPlayed: (Number(existing.gamesPlayed) || 0) + 1,
-        wins: (Number(existing.wins) || 0) + (isWinner ? 1 : 0),
-        updatedAt: Date.now()
-      };
-
-      localKahootProfilesMap[profileId] = updated;
-      saveLocalKahootProfilesMap();
-
-      if (isCloudConnected && db) {
-        try {
-          await setDoc(
-            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, profileId),
-            updated
-          );
-        } catch (e) {}
-      }
-    }
-
-    // 主持人賽中中斷遊戲控制
     window.requestKahootInterrupt = function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified) return;
       SoundFX.click();
       document.getElementById("kahoot-interrupt-confirm").classList.remove("hidden");
     };
 
     window.cancelKahootInterrupt = function () {
+      SoundFX.click();
       document.getElementById("kahoot-interrupt-confirm").classList.add("hidden");
     };
 
     window.confirmKahootInterruptReset = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
       document.getElementById("kahoot-interrupt-confirm").classList.add("hidden");
-      stopKahootQuestionTimer();
 
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      Object.values(sess.players || {}).forEach((p) => {
-        p.score = 0;
-        p.streak = 0;
-        p.lastGain = 0;
-        p.answeredIndex = -1;
-        p.lastCorrect = false;
+      Object.keys(kahootSession.players).forEach((uname) => {
+        kahootSession.players[uname].score = 0;
+        kahootSession.players[uname].streak = 0;
+        kahootSession.players[uname].lastRoundPoints = 0;
+        kahootSession.players[uname].answeredIndex = -1;
       });
-      sess.status = "lobby";
-      sess.currentIndex = 0;
-      sess.questions = [];
-      sess.interruptedNoticeAt = Date.now();
-
-      kahootState.selectedAnode = null;
-      kahootState.selectedCathode = null;
-      kahootState.hasSubmittedCurrent = false;
-
-      await persistKahootSession(sess);
-      showToast("已中斷賽局並將全場積分歸零返回待機室", "🛑");
+      kahootSession.phase = "lobby";
+      kahootSession.currentIndex = 0;
+      kahootSession.interruptedAt = Date.now();
+      await persistKahootSession();
+      showToast("已中斷賽局並將全場積分歸零返回待機室", "🔄");
     };
 
     window.confirmKahootInterruptFinish = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
       document.getElementById("kahoot-interrupt-confirm").classList.add("hidden");
-      stopKahootQuestionTimer();
-
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      await finalizeKahootPodium(sess);
-      showToast("已提前結算目前排名並進入頒獎台！", "🏆");
+      await finalizeKahootPodium();
+      showToast("已提前結算目前排名並揭曉頒獎台！", "🏆");
     };
 
-    // 賽後歸零重來
     window.hostResetKahootMatch = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified || !kahootSession) return;
       SoundFX.click();
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      Object.values(sess.players || {}).forEach((p) => {
-        p.score = 0;
-        p.streak = 0;
-        p.lastGain = 0;
-        p.answeredIndex = -1;
-        p.lastCorrect = false;
+      Object.keys(kahootSession.players).forEach((uname) => {
+        kahootSession.players[uname].score = 0;
+        kahootSession.players[uname].streak = 0;
+        kahootSession.players[uname].lastRoundPoints = 0;
+        kahootSession.players[uname].answeredIndex = -1;
       });
-      sess.status = "lobby";
-      sess.currentIndex = 0;
-      sess.questions = [];
-      sess.interruptedNoticeAt = 0;
-      kahootState.selectedAnode = null;
-      kahootState.selectedCathode = null;
-      kahootState.hasSubmittedCurrent = false;
-
-      await persistKahootSession(sess);
-      showToast("已歸零重來！隨時可再次啟動新一局", "🔄");
+      kahootSession.phase = "lobby";
+      kahootSession.currentIndex = 0;
+      kahootSession.questions = [];
+      kahootSession.interruptedAt = 0;
+      await persistKahootSession();
+      showToast("全場積分已歸零，隨時可重新開賽！", "🔄");
     };
 
     window.hostClearRoomKahootHistory = async function () {
-      if (!kahootState.isHostAuthenticated) return;
+      if (!isKahootHostVerified) return;
       SoundFX.click();
-      const allMap = getMergedKahootProfilesMap();
-      const targetIds = Object.keys(allMap).filter(
-        (id) => (allMap[id].roomCode || DEFAULT_ROOM_CODE) === currentRoomCode
-      );
-      for (const id of targetIds) {
-        delete localKahootProfilesMap[id];
-        delete cloudKahootProfilesMap[id];
-        if (isCloudConnected && db) {
+      const targetRoom = currentRoomCode;
+
+      Object.keys(localKahootScoresMap).forEach((k) => {
+        if ((localKahootScoresMap[k]?.roomCode || DEFAULT_ROOM_CODE) === targetRoom) {
+          delete localKahootScoresMap[k];
+        }
+      });
+      saveLocalKahootScoresMap();
+
+      if (isCloudConnected && db) {
+        const cloudKeys = Object.keys(cloudKahootScoresMap).filter(
+          (k) => (cloudKahootScoresMap[k]?.roomCode || DEFAULT_ROOM_CODE) === targetRoom
+        );
+        for (const k of cloudKeys) {
           try {
-            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, id));
+            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, k));
           } catch (e) {}
         }
       }
-      saveLocalKahootProfilesMap();
       renderAllLeaderboards();
       showToast("已清空本房間 Kahoot 歷屆競技榜", "🗑️");
     };
 
-    function stopKahootQuestionTimer() {
-      if (kahootState.timerInterval) {
-        clearInterval(kahootState.timerInterval);
-        kahootState.timerInterval = null;
-      }
-    }
-
-    function ensureKahootQuestionTimer(sess) {
-      stopKahootQuestionTimer();
-      const duration = sess.questionDuration || 20;
-      kahootState.timerInterval = setInterval(async () => {
-        const cur = kahootState.session;
-        if (!cur || cur.status !== "question") {
-          stopKahootQuestionTimer();
-          return;
-        }
-        const elapsed = (Date.now() - (cur.questionStartedAt || Date.now())) / 1000;
-        const remain = Math.max(0, duration - elapsed);
-        const timerText = document.getElementById("kahoot-q-timer-text");
-        const timerBar = document.getElementById("kahoot-q-timer-bar");
-        if (timerText) timerText.textContent = remain.toFixed(1);
-        if (timerBar) timerBar.style.width = `${(remain / duration) * 100}%`;
-
-        if (remain <= 0) {
-          stopKahootQuestionTimer();
-          if (kahootState.isHostAuthenticated) {
-            cur.status = "reveal";
-            await persistKahootSession(cur);
-          }
-        }
-      }, 100);
-    }
-
     function renderKahootQuestionOptions() {
-      const sess = kahootState.session;
-      if (!sess || !sess.questions || !sess.questions[sess.currentIndex]) return;
-      const q = sess.questions[sess.currentIndex];
+      if (!kahootSession || !kahootSession.questions[kahootSession.currentIndex]) return;
+      const q = kahootSession.questions[kahootSession.currentIndex];
       const letters = ["A", "B", "C", "D"];
 
-      const aBox = document.getElementById("kahoot-anode-options");
-      const cBox = document.getElementById("kahoot-cathode-options");
-      if (aBox) {
-        aBox.innerHTML = q.anodeOptions
+      const anodeEl = document.getElementById("kahoot-anode-options");
+      const cathodeEl = document.getElementById("kahoot-cathode-options");
+
+      if (anodeEl) {
+        anodeEl.innerHTML = q.anodeOptions
           .map((opt, idx) => {
-            const selected = kahootState.selectedAnode === idx;
-            const cls = selected
-              ? "bg-pink-500/25 border-pink-400 text-white ring-1 ring-pink-400"
-              : "bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200";
-            return `
-              <button type="button" onclick="selectKahootOption('anode', ${idx})" ${kahootState.hasSubmittedCurrent ? "disabled" : ""} class="option-btn w-full px-3 py-2 rounded-xl border text-left text-xs font-bold flex items-center gap-2 ${cls}">
-                <span class="font-mono-tech text-[10px] px-1.5 py-0.5 rounded bg-slate-950 text-pink-300">${letters[idx]}</span>
-                <span>${escapeHtml(opt)}</span>
-              </button>
-            `;
+            const selected = idx === kahootSelectedAnode;
+            return `<button type="button" ${kahootHasSubmittedCurrent ? "disabled" : ""} onclick="selectKahootOption('anode', ${idx})" class="w-full px-3 py-2 rounded-xl border text-left text-xs font-bold flex items-center gap-2 transition ${
+              selected
+                ? "bg-pink-500/25 border-pink-400 text-white"
+                : "bg-slate-900/85 hover:bg-slate-800 border-slate-700 text-slate-200"
+            }">
+              <span class="w-5 h-5 rounded bg-slate-950 flex items-center justify-center text-[10px] font-mono-tech">${letters[idx]}</span>
+              <span>${escapeHtml(opt)}</span>
+            </button>`;
           })
           .join("");
       }
-      if (cBox) {
-        cBox.innerHTML = q.cathodeOptions
+
+      if (cathodeEl) {
+        cathodeEl.innerHTML = q.cathodeOptions
           .map((opt, idx) => {
-            const selected = kahootState.selectedCathode === idx;
-            const cls = selected
-              ? "bg-cyan-500/25 border-cyan-400 text-white ring-1 ring-cyan-400"
-              : "bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200";
-            return `
-              <button type="button" onclick="selectKahootOption('cathode', ${idx})" ${kahootState.hasSubmittedCurrent ? "disabled" : ""} class="option-btn w-full px-3 py-2 rounded-xl border text-left text-xs font-bold flex items-center gap-2 ${cls}">
-                <span class="font-mono-tech text-[10px] px-1.5 py-0.5 rounded bg-slate-950 text-cyan-300">${letters[idx]}</span>
-                <span>${escapeHtml(opt)}</span>
-              </button>
-            `;
+            const selected = idx === kahootSelectedCathode;
+            return `<button type="button" ${kahootHasSubmittedCurrent ? "disabled" : ""} onclick="selectKahootOption('cathode', ${idx})" class="w-full px-3 py-2 rounded-xl border text-left text-xs font-bold flex items-center gap-2 transition ${
+              selected
+                ? "bg-cyan-500/25 border-cyan-400 text-white"
+                : "bg-slate-900/85 hover:bg-slate-800 border-slate-700 text-slate-200"
+            }">
+              <span class="w-5 h-5 rounded bg-slate-950 flex items-center justify-center text-[10px] font-mono-tech">${letters[idx]}</span>
+              <span>${escapeHtml(opt)}</span>
+            </button>`;
           })
           .join("");
       }
+    }
+
+    function startKahootCountdownLoop() {
+      clearInterval(kahootTimerId);
+      kahootTimerId = setInterval(async () => {
+        if (!kahootSession || kahootSession.phase !== "question") {
+          clearInterval(kahootTimerId);
+          return;
+        }
+        const dur = kahootSession.questionDuration || 20;
+        const elapsed = (Date.now() - (kahootSession.questionStartTime || Date.now())) / 1000;
+        const left = Math.max(0, dur - elapsed);
+
+        const tText = document.getElementById("kahoot-q-timer-text");
+        const tBar = document.getElementById("kahoot-q-timer-bar");
+        if (tText) tText.textContent = left.toFixed(1);
+        if (tBar) tBar.style.width = `${(left / dur) * 100}%`;
+
+        if (left <= 0) {
+          clearInterval(kahootTimerId);
+          if (isKahootHostVerified) {
+            kahootSession.phase = "reveal";
+            await persistKahootSession();
+          }
+        }
+      }, 120);
     }
 
     function renderKahootUI() {
-      const kahootScreen = document.getElementById("screen-kahoot");
-      if (!kahootScreen || kahootScreen.classList.contains("hidden")) return;
+      if (!kahootSession) return;
+      document.getElementById("kahoot-room-badge").textContent = getRoomDisplayName(kahootSession.roomCode);
 
-      const sess = ensureLocalKahootSession(currentRoomCode);
-      const playersArr = Object.values(sess.players || {});
-
-      // 若非主持人且自己被主持人清空移出名單，自動退回大廳並提示
-      if (!kahootState.isHostAuthenticated && currentUsername && !sess.players[currentUsername]) {
-        showToast("主持人已清空本場競技場名單，請重新進入集結。", "🧹");
-        leaveKahootArena(true);
-        return;
-      }
-
-      document.getElementById("kahoot-room-badge").textContent = getRoomDisplayName(currentRoomCode);
+      const phase = kahootSession.phase || "lobby";
+      ["kahoot-phase-lobby", "kahoot-phase-question", "kahoot-phase-reveal", "kahoot-phase-podium"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add("hidden");
+      });
 
       const topInterruptBtn = document.getElementById("btn-kahoot-top-interrupt");
       if (topInterruptBtn) {
-        if (kahootState.isHostAuthenticated && (sess.status === "question" || sess.status === "reveal")) {
+        if (isKahootHostVerified && (phase === "question" || phase === "reveal")) {
           topInterruptBtn.classList.remove("hidden");
         } else {
           topInterruptBtn.classList.add("hidden");
@@ -3866,241 +3881,221 @@
 
       const interruptedBanner = document.getElementById("kahoot-interrupted-banner");
       if (interruptedBanner) {
-        if (sess.status === "lobby" && sess.interruptedNoticeAt && Date.now() - sess.interruptedNoticeAt < 15000) {
+        if (phase === "lobby" && kahootSession.interruptedAt && Date.now() - kahootSession.interruptedAt < 15000) {
           interruptedBanner.classList.remove("hidden");
         } else {
           interruptedBanner.classList.add("hidden");
         }
       }
 
-      const phaseLobby = document.getElementById("kahoot-phase-lobby");
-      const phaseQuestion = document.getElementById("kahoot-phase-question");
-      const phaseReveal = document.getElementById("kahoot-phase-reveal");
-      const phasePodium = document.getElementById("kahoot-phase-podium");
-      phaseLobby.classList.add("hidden");
-      phaseQuestion.classList.add("hidden");
-      phaseReveal.classList.add("hidden");
-      phasePodium.classList.add("hidden");
+      const playersArr = Object.values(kahootSession.players || {});
+      const sortedStandings = [...playersArr].sort((a, b) => (b.score || 0) - (a.score || 0));
 
-      if (sess.status === "lobby") {
-        stopKahootQuestionTimer();
-        phaseLobby.classList.remove("hidden");
+      if (phase === "lobby") {
+        document.getElementById("kahoot-phase-lobby").classList.remove("hidden");
         document.getElementById("kahoot-status-subtitle").textContent = "集結待機室：等待主持人啟動全場同步搶答";
         document.getElementById("kahoot-player-count").textContent = playersArr.length;
-        document.getElementById("kahoot-lobby-settings-summary").textContent = `共 ${sess.questionCount || 8} 題・每題 ${sess.questionDuration || 20} 秒`;
+        document.getElementById("kahoot-lobby-settings-summary").textContent = `共 ${
+          kahootSession.questionCount || 8
+        } 題・每題 ${kahootSession.questionDuration || 20} 秒`;
 
         const clearBtn = document.getElementById("btn-kahoot-clear-players");
-        const authBox = document.getElementById("kahoot-host-auth-box");
-        const ctrlBox = document.getElementById("kahoot-host-controls-box");
-
-        if (kahootState.isHostAuthenticated) {
-          if (clearBtn) clearBtn.classList.remove("hidden");
-          if (authBox) authBox.classList.add("hidden");
-          if (ctrlBox) ctrlBox.classList.remove("hidden");
-
-          [8, 12, 16].forEach((cnt) => {
-            const b = document.getElementById(`kahoot-qcount-${cnt}`);
-            if (!b) return;
-            b.className = (sess.questionCount || 8) === cnt
-              ? "py-2 rounded-xl bg-fuchsia-500 text-white font-black text-xs"
-              : "py-2 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs";
-          });
-          const dur = sess.questionDuration || 20;
-          const slider = document.getElementById("kahoot-duration-slider");
-          const durLabel = document.getElementById("kahoot-duration-label");
-          if (slider) slider.value = dur;
-          if (durLabel) durLabel.textContent = `${dur} 秒`;
-        } else {
-          if (clearBtn) clearBtn.classList.add("hidden");
-          if (authBox) authBox.classList.remove("hidden");
-          if (ctrlBox) ctrlBox.classList.add("hidden");
+        if (clearBtn) {
+          if (isKahootHostVerified) clearBtn.classList.remove("hidden");
+          else clearBtn.classList.add("hidden");
         }
 
         const grid = document.getElementById("kahoot-players-grid");
         if (grid) {
-          grid.innerHTML = playersArr
-            .map((p) => {
-              const safeName = escapeHtml(p.username);
-              const removeBtn = kahootState.isHostAuthenticated
-                ? `<button type="button" onclick="removeSingleKahootPlayer('${safeName.replace(/'/g, "\\'")}')" class="text-rose-400 hover:text-rose-300 font-black text-xs ml-1">✕</button>`
-                : "";
-              return `
-                <div class="px-3 py-2 rounded-xl bg-slate-950/85 border border-slate-800 flex items-center justify-between gap-1 text-xs font-bold text-white">
-                  <span class="truncate">${p.isBot ? "" : "🧑‍🔬 "}${safeName}</span>
-                  ${removeBtn}
+          if (playersArr.length === 0) {
+            grid.innerHTML = `<div class="col-span-full text-center py-6 text-xs text-slate-500">目前尚無同學在競技場內</div>`;
+          } else {
+            grid.innerHTML = playersArr
+              .map(
+                (p) => `
+                <div class="px-3 py-2 rounded-xl bg-slate-950/85 border ${
+                  p.username === currentUsername ? "border-fuchsia-400 text-fuchsia-200" : "border-slate-800 text-white"
+                } text-xs font-bold flex items-center justify-between gap-1.5">
+                  <span class="truncate">🧑‍🔬 ${escapeHtml(p.username)}</span>
+                  ${
+                    isKahootHostVerified
+                      ? `<button type="button" onclick="removeSingleKahootPlayer('${escapeHtml(p.username)}')" class="text-rose-400 hover:text-rose-300 font-black px-1">✕</button>`
+                      : ""
+                  }
                 </div>
-              `;
-            })
-            .join("");
+              `
+              )
+              .join("");
+          }
         }
-        renderAllLeaderboards();
-      } else if (sess.status === "question") {
-        phaseQuestion.classList.remove("hidden");
-        const q = sess.questions[sess.currentIndex];
+        renderRoomKahootHistoryLists();
+      } else if (phase === "question") {
+        document.getElementById("kahoot-phase-question").classList.remove("hidden");
+        const q = kahootSession.questions[kahootSession.currentIndex];
         if (!q) return;
 
-        // 切換到新題目時重置作答狀態
-        const me = sess.players[currentUsername];
-        kahootState.hasSubmittedCurrent = Boolean(me && me.answeredIndex === sess.currentIndex);
+        const meObj = kahootSession.players[currentUsername];
+        if (meObj && meObj.answeredIndex !== kahootSession.currentIndex && kahootHasSubmittedCurrent) {
+          kahootHasSubmittedCurrent = false;
+          kahootSelectedAnode = null;
+          kahootSelectedCathode = null;
+        }
 
-        document.getElementById("kahoot-status-subtitle").textContent = `同步搶答進行中（第 ${sess.currentIndex + 1} / ${sess.questions.length} 題）`;
-        document.getElementById("kahoot-q-progress").textContent = `第 ${sess.currentIndex + 1} / ${sess.questions.length} 題`;
+        const answeredNum = playersArr.filter((p) => p.answeredIndex === kahootSession.currentIndex).length;
+        const myRankIdx = sortedStandings.findIndex((p) => p.username === currentUsername);
+        const myScore = meObj ? meObj.score || 0 : 0;
 
-        const answeredCount = playersArr.filter((p) => p.answeredIndex === sess.currentIndex).length;
-        document.getElementById("kahoot-answered-count").textContent = `${answeredCount} / ${playersArr.length}`;
-
-        const sorted = [...playersArr].sort((a, b) => (b.score || 0) - (a.score || 0));
-        const myRankIdx = sorted.findIndex((p) => p.username === currentUsername);
-        document.getElementById("kahoot-my-live-rank").textContent = myRankIdx >= 0 ? `第 ${myRankIdx + 1} 名` : "--";
-        document.getElementById("kahoot-my-live-score").textContent = me ? me.score || 0 : 0;
+        document.getElementById("kahoot-status-subtitle").textContent = `全場同步搶答進行中（第 ${
+          kahootSession.currentIndex + 1
+        } / ${kahootSession.questions.length} 題）`;
+        document.getElementById("kahoot-q-progress").textContent = `第 ${kahootSession.currentIndex + 1} / ${
+          kahootSession.questions.length
+        } 題`;
+        document.getElementById("kahoot-answered-count").textContent = `${answeredNum} / ${playersArr.length}`;
+        document.getElementById("kahoot-my-live-rank").textContent = `第 ${myRankIdx >= 0 ? myRankIdx + 1 : 1} 名`;
+        document.getElementById("kahoot-my-live-score").textContent = myScore;
 
         document.getElementById("kahoot-q-cat").textContent = q.category;
-        document.getElementById("kahoot-q-elec").textContent = q.electrode;
+        document.getElementById("kahoot-q-elec").textContent = `電極：${q.electrode}`;
         document.getElementById("kahoot-q-title").textContent = q.title;
         document.getElementById("kahoot-q-cond").textContent = q.condition;
 
+        renderKahootQuestionOptions();
+
         const submitBtn = document.getElementById("btn-kahoot-submit");
         const lockHint = document.getElementById("kahoot-lock-hint");
-        if (kahootState.hasSubmittedCurrent) {
-          if (submitBtn) {
-            submitBtn.disabled = true;
-            submitBtn.className = "w-full py-3 rounded-2xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-black text-sm";
-            submitBtn.textContent = "✅ 已鎖定答案！等待其他同學交卷或倒數結束...";
-          }
-          if (lockHint) lockHint.textContent = "已送出作答，請等待全場揭曉即時排名！";
+        if (kahootHasSubmittedCurrent) {
+          submitBtn.disabled = true;
+          submitBtn.className = "w-full py-3 rounded-2xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-black text-sm";
+          submitBtn.textContent = "✅ 已鎖定答案！等待全場倒數結束揭曉排名...";
+          if (lockHint) lockHint.textContent = "你已完成作答，請等待其他同學或倒數結束！";
         } else {
           if (lockHint) lockHint.textContent = "請分別點選陽極與陰極產物後按下送出。";
-          if (submitBtn) {
-            if (kahootState.selectedAnode !== null && kahootState.selectedCathode !== null) {
-              submitBtn.disabled = false;
-              submitBtn.className = "w-full py-3 rounded-2xl bg-gradient-to-r from-fuchsia-500 to-cyan-400 text-slate-950 font-black text-sm shadow-lg";
-              submitBtn.textContent = "⚡ 鎖定雙極產物並送出搶答！";
-            } else {
-              submitBtn.disabled = true;
-              submitBtn.className = "w-full py-3 rounded-2xl bg-slate-800 text-slate-500 font-black text-sm";
-              submitBtn.textContent = "請選擇陽極與陰極產物";
-            }
-          }
         }
 
         const hostQBar = document.getElementById("kahoot-host-question-bar");
         if (hostQBar) {
-          if (kahootState.isHostAuthenticated) hostQBar.classList.remove("hidden");
+          if (isKahootHostVerified) hostQBar.classList.remove("hidden");
           else hostQBar.classList.add("hidden");
         }
 
-        renderKahootQuestionOptions();
-        ensureKahootQuestionTimer(sess);
-      } else if (sess.status === "reveal") {
-        stopKahootQuestionTimer();
-        phaseReveal.classList.remove("hidden");
-        const q = sess.questions[sess.currentIndex];
-        if (!q) return;
-
-        document.getElementById("kahoot-status-subtitle").textContent = `第 ${sess.currentIndex + 1} 題答案揭曉與即時戰況`;
-        document.getElementById("kahoot-reveal-q-title").textContent = q.title;
-        document.getElementById("kahoot-reveal-anode").textContent = q.anodeOptions[q.anodeCorrect];
-        document.getElementById("kahoot-reveal-cathode").textContent = q.cathodeOptions[q.cathodeCorrect];
-        document.getElementById("kahoot-reveal-exp").textContent = q.explanation;
-
-        const hostRBar = document.getElementById("kahoot-host-reveal-bar");
-        const guestWait = document.getElementById("kahoot-guest-reveal-wait");
-        const nextQBtn = document.getElementById("btn-kahoot-next-q");
-        if (kahootState.isHostAuthenticated) {
-          if (hostRBar) hostRBar.classList.remove("hidden");
-          if (guestWait) guestWait.classList.add("hidden");
-          if (nextQBtn) {
-            const isLast = sess.currentIndex >= sess.questions.length - 1;
-            nextQBtn.textContent = isLast ? "🏆 揭曉最終冠軍頒獎台" : "⏭️ 進入下一題同步搶答";
-          }
-        } else {
-          if (hostRBar) hostRBar.classList.add("hidden");
-          if (guestWait) guestWait.classList.remove("hidden");
+        startKahootCountdownLoop();
+      } else if (phase === "reveal") {
+        clearInterval(kahootTimerId);
+        document.getElementById("kahoot-phase-reveal").classList.remove("hidden");
+        const q = kahootSession.questions[kahootSession.currentIndex];
+        if (q) {
+          document.getElementById("kahoot-status-subtitle").textContent = `第 ${kahootSession.currentIndex + 1} 題答案揭曉與即時排名`;
+          document.getElementById("kahoot-reveal-q-title").textContent = q.title;
+          document.getElementById("kahoot-reveal-anode").textContent = q.anodeOptions[q.anodeCorrect];
+          document.getElementById("kahoot-reveal-cathode").textContent = q.cathodeOptions[q.cathodeCorrect];
+          document.getElementById("kahoot-reveal-exp").textContent = q.explanation;
         }
 
-        const sorted = [...playersArr].sort((a, b) => (b.score || 0) - (a.score || 0));
-        const standingsList = document.getElementById("kahoot-live-standings-list");
-        if (standingsList) {
-          standingsList.innerHTML = sorted
+        const hostRBar = document.getElementById("kahoot-host-reveal-bar");
+        const guestRWait = document.getElementById("kahoot-guest-reveal-wait");
+        const nextBtn = document.getElementById("btn-kahoot-next-q");
+        if (isKahootHostVerified) {
+          hostRBar.classList.remove("hidden");
+          guestRWait.classList.add("hidden");
+          if (nextBtn) {
+            nextBtn.textContent =
+              kahootSession.currentIndex + 1 >= kahootSession.questions.length
+                ? "🏆 揭曉最終冠軍頒獎台"
+                : "⏭️ 進入下一題同步搶答";
+          }
+        } else {
+          hostRBar.classList.add("hidden");
+          guestRWait.classList.remove("hidden");
+        }
+
+        const standingsEl = document.getElementById("kahoot-live-standings-list");
+        if (standingsEl) {
+          standingsEl.innerHTML = sortedStandings
             .map((p, idx) => {
               const rank = idx + 1;
-              const streakBadge = (p.streak || 0) >= 2 ? `<span class="text-[11px] text-amber-300 font-bold">🔥 ${p.streak}連勝</span>` : "";
-              const gainBadge = (p.lastGain || 0) > 0
-                ? `<span class="text-[11px] text-emerald-300 font-mono-tech font-bold">+${p.lastGain}</span>`
-                : `<span class="text-[11px] text-slate-500 font-mono-tech">+0</span>`;
+              const medal = rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : `#${rank}`;
+              const gained = p.lastRoundPoints || 0;
               return `
-                <div class="p-2.5 rounded-xl bg-slate-950/85 border ${rank === 1 ? "border-amber-400/55" : "border-slate-800"} flex items-center justify-between gap-2">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span class="font-mono-tech text-xs font-black text-fuchsia-300 w-6">#${rank}</span>
-                    <span class="text-xs sm:text-sm font-black text-white truncate">${escapeHtml(p.username)}</span>
-                    ${streakBadge}
+                <div class="p-3 rounded-xl border flex items-center justify-between gap-2 ${
+                  p.username === currentUsername
+                    ? "bg-fuchsia-500/20 border-fuchsia-400"
+                    : "bg-slate-950/85 border-slate-800"
+                }">
+                  <div class="flex items-center gap-2.5 min-w-0">
+                    <span class="font-mono-tech font-black text-sm text-amber-300 w-7">${medal}</span>
+                    <div class="min-w-0">
+                      <div class="text-xs sm:text-sm font-black text-white truncate">${escapeHtml(p.username)}</div>
+                      <div class="text-[11px] text-slate-400">
+                        ${gained > 0 ? `<span class="text-emerald-300 font-bold">+${gained} 分</span>` : "本題 +0 分"}
+                        ${p.streak >= 2 ? `・🔥 ${p.streak} 連勝` : ""}
+                      </div>
+                    </div>
                   </div>
-                  <div class="flex items-center gap-2.5 shrink-0">
-                    ${gainBadge}
-                    <span class="font-mono-tech text-sm font-black text-cyan-300">${p.score || 0} 分</span>
-                  </div>
+                  <div class="font-mono-tech font-black text-base text-cyan-300 shrink-0">${p.score || 0}</div>
                 </div>
               `;
             })
             .join("");
         }
-      } else if (sess.status === "podium") {
-        stopKahootQuestionTimer();
-        phasePodium.classList.remove("hidden");
-        document.getElementById("kahoot-status-subtitle").textContent = "本場競技圓滿結束！最終榮耀頒獎台";
-
-        const sorted = [...playersArr].sort((a, b) => (b.score || 0) - (a.score || 0));
-        const top3 = sorted.slice(0, 3);
-        const medals = ["🥇 冠軍", "🥈 亞軍", "🥉 季軍"];
-        const colors = [
-          "border-amber-400/70 bg-amber-500/15",
-          "border-slate-300/60 bg-slate-400/15",
-          "border-orange-400/60 bg-orange-500/15"
-        ];
+      } else if (phase === "podium") {
+        clearInterval(kahootTimerId);
+        document.getElementById("kahoot-phase-podium").classList.remove("hidden");
+        document.getElementById("kahoot-status-subtitle").textContent = "最終榮耀頒獎台結算";
 
         const podiumCards = document.getElementById("kahoot-podium-cards");
         if (podiumCards) {
+          const top3 = [sortedStandings[1], sortedStandings[0], sortedStandings[2]];
+          const labels = ["🥈 亞軍", "🥇 總冠軍", "🥉 季軍"];
+          const styles = [
+            "bg-slate-900/90 border-slate-500/50",
+            "bg-gradient-to-b from-amber-500/25 to-slate-900 border-amber-400 shadow-lg shadow-amber-500/20",
+            "bg-slate-900/90 border-orange-500/40"
+          ];
           podiumCards.innerHTML = top3
-            .map(
-              (p, idx) => `
-              <div class="p-4 rounded-2xl border ${colors[idx]} space-y-1">
-                <div class="text-sm font-black text-amber-300">${medals[idx]}</div>
-                <div class="text-base font-black text-white truncate">${escapeHtml(p.username)}</div>
-                <div class="font-mono-tech text-xl font-black text-cyan-300">${p.score || 0} 分</div>
-              </div>
-            `
-            )
-            .join("");
-        }
-
-        const fullList = document.getElementById("kahoot-podium-full-list");
-        if (fullList) {
-          fullList.innerHTML = sorted
-            .map(
-              (p, idx) => `
-              <div class="px-3 py-2 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between text-xs">
-                <span class="font-bold text-white">#${idx + 1} ${escapeHtml(p.username)}</span>
-                <span class="font-mono-tech font-black text-fuchsia-300">${p.score || 0} 分</span>
-              </div>
-            `
-            )
+            .map((p, i) => {
+              if (!p) {
+                return `<div class="p-4 rounded-2xl border border-slate-800 bg-slate-950/50 text-xs text-slate-600 flex items-center justify-center">從缺</div>`;
+              }
+              return `
+                <div class="p-4 rounded-2xl border ${styles[i]} space-y-1">
+                  <div class="text-xs font-black text-amber-300">${labels[i]}</div>
+                  <div class="text-base font-black text-white truncate">${escapeHtml(p.username)}</div>
+                  <div class="font-mono-tech text-xl font-black text-fuchsia-300">${p.score || 0} 分</div>
+                </div>
+              `;
+            })
             .join("");
         }
 
         const hostPodiumCtrls = document.getElementById("kahoot-podium-host-controls");
         const guestPodiumWait = document.getElementById("kahoot-podium-guest-wait");
-        if (kahootState.isHostAuthenticated) {
-          if (hostPodiumCtrls) hostPodiumCtrls.classList.remove("hidden");
-          if (guestPodiumWait) guestPodiumWait.classList.add("hidden");
+        if (isKahootHostVerified) {
+          hostPodiumCtrls.classList.remove("hidden");
+          guestPodiumWait.classList.add("hidden");
         } else {
-          if (hostPodiumCtrls) hostPodiumCtrls.classList.add("hidden");
-          if (guestPodiumWait) guestPodiumWait.classList.remove("hidden");
+          hostPodiumCtrls.classList.add("hidden");
+          guestPodiumWait.classList.remove("hidden");
         }
-        renderAllLeaderboards();
+
+        const fullList = document.getElementById("kahoot-podium-full-list");
+        if (fullList) {
+          fullList.innerHTML = sortedStandings
+            .map(
+              (p, idx) => `
+              <div class="px-3 py-2 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between text-xs">
+                <span class="font-bold text-white">#${idx + 1} ${escapeHtml(p.username)}</span>
+                <span class="font-mono-tech font-black text-cyan-300">${p.score || 0} 分</span>
+              </div>
+            `
+            )
+            .join("");
+        }
+        renderRoomKahootHistoryLists();
       }
     }
 
-    // ==================== 管理者後台完整功能 ====================
+    // ==================== 7. 管理者後台系統 ====================
     window.openAdminModal = function () {
       SoundFX.click();
       isAdminAuthenticated = false;
@@ -4117,7 +4112,14 @@
       document.getElementById("modal-admin-login").classList.add("hidden");
     };
 
-    window.verifyAdminLogin = function () {
+    window.closeAdminPanel = function () {
+      SoundFX.click();
+      isAdminAuthenticated = false;
+      adminPendingDeleteRoomCode = null;
+      document.getElementById("modal-admin-panel").classList.add("hidden");
+    };
+
+    window.verifyAdminLogin = async function () {
       SoundFX.click();
       const input = document.getElementById("admin-pwd-input");
       const err = document.getElementById("admin-login-error");
@@ -4135,6 +4137,8 @@
       adminPendingDeleteRoomCode = null;
       SoundFX.correct();
 
+      await purgeInvalidRooms();
+
       document.getElementById("modal-admin-login").classList.add("hidden");
       document.getElementById("admin-delete-room-confirm").classList.add("hidden");
       document.getElementById("admin-clear-kahoot-confirm").classList.add("hidden");
@@ -4150,12 +4154,6 @@
       adminRefreshUI();
     };
 
-    window.closeAdminPanel = function () {
-      SoundFX.click();
-      isAdminAuthenticated = false;
-      document.getElementById("modal-admin-panel").classList.add("hidden");
-    };
-
     window.adminGenerateRandomCode = function () {
       SoundFX.click();
       const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -4163,8 +4161,8 @@
       for (let i = 0; i < 4; i++) {
         code += chars[Math.floor(Math.random() * chars.length)];
       }
-      const input = document.getElementById("admin-new-room-code");
-      if (input) input.value = code;
+      const codeInput = document.getElementById("admin-new-room-code");
+      if (codeInput) codeInput.value = code;
     };
 
     window.adminCreateRoom = async function () {
@@ -4172,33 +4170,40 @@
       SoundFX.click();
       const nameInput = document.getElementById("admin-new-room-name");
       const codeInput = document.getElementById("admin-new-room-code");
-      const rName = (nameInput ? nameInput.value : "").trim();
-      const rCode = (codeInput ? codeInput.value : "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+      const roomName = (nameInput ? nameInput.value : "").trim();
+      const roomCode = (codeInput ? codeInput.value : "").trim().toUpperCase();
 
-      if (!rName || !rCode) {
-        showToast("請輸入新房間名稱與連線碼！", "⚠️");
+      if (!roomName || !roomCode) {
+        showToast("請填寫完整的新房間名稱與連線碼！", "⚠️");
         return;
       }
 
-      const newRoom = {
-        code: rCode,
-        name: rName,
-        users: []
+      const roomObj = {
+        code: roomCode,
+        name: roomName,
+        users: [],
+        updatedAt: Date.now()
       };
-      localRoomsMap[rCode] = newRoom;
-      saveLocalRoomsMap();
-      await syncRoomToCloud(newRoom);
 
-      adminSelectedRoomCode = rCode;
-      currentRoomCode = rCode;
-      safeSetStorage(STORAGE_ROOM_KEY, rCode);
+      localRoomsMap[roomCode] = roomObj;
+      saveLocalRoomsMap();
+
+      if (isCloudConnected && db) {
+        try {
+          await setDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, roomCode), roomObj);
+        } catch (e) {}
+      }
 
       if (nameInput) nameInput.value = "";
       if (codeInput) codeInput.value = "";
+      adminSelectedRoomCode = roomCode;
+      currentRoomCode = roomCode;
+      safeSetStorage(STORAGE_ROOM_KEY, roomCode);
+
       updateIdentityAndRoomUI();
       renderAllLeaderboards();
       adminRefreshUI();
-      showToast(`已建立並切換至房間「${rName}」`, "✅");
+      showToast(`已建立並切換至房間：${roomName} (${roomCode})`, "✅");
     };
 
     window.adminSelectRoom = function (code) {
@@ -4217,55 +4222,70 @@
       if (!isAdminAuthenticated || code === DEFAULT_ROOM_CODE) return;
       SoundFX.click();
       adminPendingDeleteRoomCode = code;
-      const rooms = getMergedRoomsMap();
-      const rName = rooms[code]?.name || code;
-      document.getElementById("admin-delete-room-text").textContent = `確定要刪除房間「${rName} (${code})」及其名單與成績嗎？`;
+      const roomName = getRoomDisplayName(code);
+      document.getElementById("admin-delete-room-text").textContent = `確定要永久刪除「${roomName} (${code})」及其名單與成績嗎？`;
       document.getElementById("admin-delete-room-confirm").classList.remove("hidden");
     };
 
     window.adminCancelDeleteRoom = function () {
+      SoundFX.click();
       adminPendingDeleteRoomCode = null;
       document.getElementById("admin-delete-room-confirm").classList.add("hidden");
     };
 
     window.adminConfirmDeleteRoom = async function () {
       if (!isAdminAuthenticated || !adminPendingDeleteRoomCode) return;
-      const code = adminPendingDeleteRoomCode;
-      adminPendingDeleteRoomCode = null;
-      document.getElementById("admin-delete-room-confirm").classList.add("hidden");
+      const targetCode = adminPendingDeleteRoomCode;
       SoundFX.click();
 
-      delete localRoomsMap[code];
-      delete cloudRoomsMap[code];
+      delete localRoomsMap[targetCode];
+      delete cloudRoomsMap[targetCode];
       saveLocalRoomsMap();
+
+      Object.keys(localSoloScoresMap).forEach((k) => {
+        if ((localSoloScoresMap[k]?.roomCode || DEFAULT_ROOM_CODE) === targetCode) delete localSoloScoresMap[k];
+      });
+      saveLocalSoloScoresMap();
+
+      Object.keys(localKahootScoresMap).forEach((k) => {
+        if ((localKahootScoresMap[k]?.roomCode || DEFAULT_ROOM_CODE) === targetRoomCodeSafe(targetCode)) delete localKahootScoresMap[k];
+      });
+      saveLocalKahootScoresMap();
 
       if (isCloudConnected && db) {
         try {
-          await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, code));
+          await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, targetCode));
         } catch (e) {}
       }
 
-      if (adminSelectedRoomCode === code) adminSelectedRoomCode = DEFAULT_ROOM_CODE;
-      if (currentRoomCode === code) {
+      if (adminSelectedRoomCode === targetCode) adminSelectedRoomCode = DEFAULT_ROOM_CODE;
+      if (currentRoomCode === targetCode) {
         currentRoomCode = DEFAULT_ROOM_CODE;
         safeSetStorage(STORAGE_ROOM_KEY, DEFAULT_ROOM_CODE);
       }
 
+      adminPendingDeleteRoomCode = null;
+      document.getElementById("admin-delete-room-confirm").classList.add("hidden");
       updateIdentityAndRoomUI();
       renderAllLeaderboards();
       adminRefreshUI();
-      showToast("已刪除指定班級房間", "🗑️");
+      showToast(`已刪除房間 (${targetCode})`, "🗑️");
     };
+
+    function targetRoomCodeSafe(code) {
+      return code || DEFAULT_ROOM_CODE;
+    }
 
     window.adminRequestClearKahootPlayers = function () {
       if (!isAdminAuthenticated) return;
       SoundFX.click();
-      const rName = getRoomDisplayName(adminSelectedRoomCode);
-      document.getElementById("admin-clear-kahoot-text").textContent = `確定要清空「${rName}」目前參加 Kahoot 即時競技場的所有同學嗎？`;
+      const roomName = getRoomDisplayName(adminSelectedRoomCode);
+      document.getElementById("admin-clear-kahoot-text").textContent = `確定要清空「${roomName}」目前參加 Kahoot 即時競技場的所有同學嗎？`;
       document.getElementById("admin-clear-kahoot-confirm").classList.remove("hidden");
     };
 
     window.adminCancelClearKahootPlayers = function () {
+      SoundFX.click();
       document.getElementById("admin-clear-kahoot-confirm").classList.add("hidden");
     };
 
@@ -4273,20 +4293,90 @@
       if (!isAdminAuthenticated) return;
       SoundFX.click();
       document.getElementById("admin-clear-kahoot-confirm").classList.add("hidden");
-
       const targetCode = adminSelectedRoomCode;
-      if (kahootState.session && kahootState.session.roomCode === targetCode) {
-        kahootState.session.players = {};
-        await persistKahootSession(kahootState.session);
-      } else if (isCloudConnected && db) {
+
+      if (kahootSession && kahootSession.roomCode === targetCode) {
+        kahootSession.players = {};
+        renderKahootUI();
+      }
+
+      if (isCloudConnected && db) {
+        try {
+          const emptySess = createEmptyKahootSession(targetCode);
+          await setDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, targetCode), emptySess);
+        } catch (e) {}
+      }
+      showToast(`已清空「${getRoomDisplayName(targetCode)}」的競技場參加同學`, "🧹");
+    };
+
+    window.adminAddUsersToRoom = async function () {
+      if (!isAdminAuthenticated) return;
+      SoundFX.click();
+      const textarea = document.getElementById("admin-batch-users-input");
+      const raw = textarea ? textarea.value : "";
+      const names = raw
+        .split(/[\n,，、]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      if (names.length === 0) {
+        showToast("請輸入要加入的學生姓名！", "⚠️");
+        return;
+      }
+
+      const rooms = getMergedRoomsMap();
+      const targetRoom = rooms[adminSelectedRoomCode] || {
+        code: adminSelectedRoomCode,
+        name: getRoomDisplayName(adminSelectedRoomCode),
+        users: []
+      };
+
+      const set = new Set(targetRoom.users || []);
+      names.forEach((n) => set.add(n));
+      targetRoom.users = Array.from(set);
+      targetRoom.updatedAt = Date.now();
+
+      localRoomsMap[adminSelectedRoomCode] = targetRoom;
+      saveLocalRoomsMap();
+
+      if (isCloudConnected && db) {
         try {
           await setDoc(
-            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, targetCode),
-            createEmptyKahootSession(targetCode)
+            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, adminSelectedRoomCode),
+            targetRoom
           );
         } catch (e) {}
       }
-      showToast(`已清空「${getRoomDisplayName(targetCode)}」即時競技場參加同學！`, "🧹");
+
+      if (textarea) textarea.value = "";
+      updateIdentityAndRoomUI();
+      adminRefreshUI();
+      showToast(`已成功加入 ${names.length} 位學生至預建名單`, "✅");
+    };
+
+    window.adminRemoveUserFromRoom = async function (name) {
+      if (!isAdminAuthenticated) return;
+      SoundFX.click();
+      const rooms = getMergedRoomsMap();
+      const targetRoom = rooms[adminSelectedRoomCode];
+      if (!targetRoom) return;
+
+      targetRoom.users = (targetRoom.users || []).filter((u) => u !== name);
+      targetRoom.updatedAt = Date.now();
+      localRoomsMap[adminSelectedRoomCode] = targetRoom;
+      saveLocalRoomsMap();
+
+      if (isCloudConnected && db) {
+        try {
+          await setDoc(
+            doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, adminSelectedRoomCode),
+            targetRoom
+          );
+        } catch (e) {}
+      }
+
+      updateIdentityAndRoomUI();
+      adminRefreshUI();
     };
 
     window.adminCopyRoomLink = function () {
@@ -4294,18 +4384,14 @@
       SoundFX.click();
       const url = new URL(window.location.href);
       url.searchParams.set("room", adminSelectedRoomCode);
-      const shareUrl = url.toString();
-
       const ta = document.createElement("textarea");
-      ta.value = shareUrl;
+      ta.value = url.toString();
       document.body.appendChild(ta);
       ta.select();
       try {
         document.execCommand("copy");
-        showToast("已複製此房間專屬連線網址！", "🔗");
-      } catch (e) {
-        showToast("複製失敗，請手動複製網址列", "⚠️");
-      }
+        showToast(`已複製房間連線網址（${getRoomDisplayName(adminSelectedRoomCode)}）`, "🔗");
+      } catch (e) {}
       document.body.removeChild(ta);
     };
 
@@ -4317,127 +4403,83 @@
       safeRemoveStorage(STORAGE_USER_KEY);
       safeRemoveStorage(STORAGE_USER_LOCKED_KEY);
       updateIdentityAndRoomUI();
-      showToast("已解除本機學生身分鎖定！", "🔓");
-    };
-
-    window.adminAddUsersToRoom = async function () {
-      if (!isAdminAuthenticated) return;
-      SoundFX.click();
-      const input = document.getElementById("admin-batch-users-input");
-      const raw = input ? input.value : "";
-      const names = raw
-        .split(/[\n,，、;；]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-
-      if (names.length === 0) {
-        showToast("請輸入要加入的學生姓名！", "⚠️");
-        return;
-      }
-
-      const rooms = getMergedRoomsMap();
-      const room = rooms[adminSelectedRoomCode] || {
-        code: adminSelectedRoomCode,
-        name: getRoomDisplayName(adminSelectedRoomCode),
-        users: []
-      };
-      const mergedSet = new Set([...(room.users || []), ...names]);
-      room.users = Array.from(mergedSet);
-
-      localRoomsMap[adminSelectedRoomCode] = room;
-      saveLocalRoomsMap();
-      await syncRoomToCloud(room);
-
-      if (input) input.value = "";
-      updateIdentityAndRoomUI();
-      adminRefreshUI();
-      showToast(`已加入 ${names.length} 筆學生名單！`, "✅");
-    };
-
-    window.adminRemoveUserFromRoom = async function (userName) {
-      if (!isAdminAuthenticated) return;
-      SoundFX.click();
-      const rooms = getMergedRoomsMap();
-      const room = rooms[adminSelectedRoomCode];
-      if (!room) return;
-      room.users = (room.users || []).filter((u) => u !== userName);
-      localRoomsMap[adminSelectedRoomCode] = room;
-      saveLocalRoomsMap();
-      await syncRoomToCloud(room);
-      updateIdentityAndRoomUI();
-      adminRefreshUI();
+      renderAllLeaderboards();
+      showToast("已解除本機調度員身分鎖定，可重新設定姓名", "🔓");
     };
 
     window.setAdminScoreTab = function (tab) {
-      if (!isAdminAuthenticated) return;
       SoundFX.click();
       adminScoreTab = tab === "kahoot" ? "kahoot" : "solo";
-      const soloBtn = document.getElementById("admin-tab-score-solo");
-      const kahootBtn = document.getElementById("admin-tab-score-kahoot");
-      if (soloBtn && kahootBtn) {
+      const sBtn = document.getElementById("admin-tab-score-solo");
+      const kBtn = document.getElementById("admin-tab-score-kahoot");
+      if (sBtn && kBtn) {
         if (adminScoreTab === "solo") {
-          soloBtn.className = "px-3 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-xs";
-          kahootBtn.className = "px-3 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs";
+          sBtn.className = "px-3 py-1 rounded-lg bg-cyan-500 text-slate-950 font-black text-xs";
+          kBtn.className = "px-3 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs";
         } else {
-          soloBtn.className = "px-3 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs";
-          kahootBtn.className = "px-3 py-1 rounded-lg bg-fuchsia-500 text-white font-black text-xs";
+          kBtn.className = "px-3 py-1 rounded-lg bg-fuchsia-500 text-white font-black text-xs";
+          sBtn.className = "px-3 py-1 rounded-lg bg-slate-800 text-slate-300 font-bold text-xs";
         }
       }
       adminRefreshUI();
     };
 
-    window.adminDeleteScoreRecord = async function (profileId) {
+    window.adminDeleteScoreRecord = async function (docKey) {
       if (!isAdminAuthenticated) return;
       SoundFX.click();
       if (adminScoreTab === "kahoot") {
-        delete localKahootProfilesMap[profileId];
-        delete cloudKahootProfilesMap[profileId];
-        saveLocalKahootProfilesMap();
+        delete localKahootScoresMap[docKey];
+        delete cloudKahootScoresMap[docKey];
+        saveLocalKahootScoresMap();
         if (isCloudConnected && db) {
           try {
-            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, profileId));
+            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES, docKey));
           } catch (e) {}
         }
       } else {
-        delete localSoloProfilesMap[profileId];
-        delete cloudSoloProfilesMap[profileId];
-        saveLocalProfilesMap();
+        delete localSoloScoresMap[docKey];
+        delete cloudSoloScoresMap[docKey];
+        saveLocalSoloScoresMap();
         if (isCloudConnected && db) {
           try {
-            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_SOLO_SCORES, profileId));
+            await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_SOLO_SCORES, docKey));
           } catch (e) {}
         }
       }
       renderAllLeaderboards();
       adminRefreshUI();
-      showToast("已刪除該筆成績紀錄", "🗑️");
+      showToast("已刪除此筆成績紀錄", "🗑️");
     };
 
     window.adminExportCSV = function () {
       if (!isAdminAuthenticated) return;
       SoundFX.click();
-      const entries = getSortedLeaderboardEntries(adminScoreTab, "room", adminSelectedRoomCode);
-      const roomName = getRoomDisplayName(adminSelectedRoomCode);
-      const header = adminScoreTab === "kahoot"
-        ? "排名,調度員,所屬房間,Kahoot單局最高分,參賽場次,冠軍次數\n"
-        : "排名,調度員,所屬房間,一般挑戰單局最高分,完成局數,最佳正確率(%)\n";
+      const list = getMergedProfilesList(adminScoreTab).sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0));
+      const header =
+        adminScoreTab === "kahoot"
+          ? "排名,調度員,房間代碼,房間名稱,Kahoot單局最高分,參賽場次,冠軍次數\n"
+          : "排名,調度員,房間代碼,房間名稱,一般挑戰單局最高分,完成局數,最高正確率(%)\n";
 
-      const rows = entries
-        .map((item, idx) => {
-          const third = adminScoreTab === "kahoot"
-            ? `${item.gamesPlayed || 1},${item.wins || 0}`
-            : `${item.gamesPlayed || 1},${item.bestAccuracy || 0}`;
-          return `${idx + 1},"${item.username}","${roomName}",${item.bestScore || 0},${third}`;
+      const rows = list
+        .map((p, i) => {
+          const rCode = p.roomCode || DEFAULT_ROOM_CODE;
+          const rName = getRoomDisplayName(rCode);
+          return adminScoreTab === "kahoot"
+            ? `${i + 1},"${p.username}","${rCode}","${rName}",${p.bestScore || 0},${p.gamesPlayed || 1},${p.wins || 0}`
+            : `${i + 1},"${p.username}","${rCode}","${rName}",${p.bestScore || 0},${p.gamesPlayed || 1},${p.bestAccuracy || 0}`;
         })
         .join("\n");
 
       const blob = new Blob(["\uFEFF" + header + rows], { type: "text/csv;charset=utf-8;" });
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = `陽明電解王_${roomName}_${adminScoreTab === "kahoot" ? "Kahoot競技榜" : "一般挑戰榜"}.csv`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `陽明電解王_${adminScoreTab === "kahoot" ? "Kahoot競技榜" : "一般挑戰英雄榜"}_${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast("已匯出 CSV 成績報表！", "📥");
     };
 
     window.adminUpdatePassword = function () {
@@ -4451,45 +4493,39 @@
       }
       safeSetStorage(STORAGE_ADMIN_PWD_KEY, newPwd);
       if (input) input.value = "";
-      SoundFX.correct();
       document.getElementById("modal-pwd-saved").classList.remove("hidden");
     };
 
     window.closePwdSavedModal = function () {
+      SoundFX.click();
       document.getElementById("modal-pwd-saved").classList.add("hidden");
     };
 
-    // ==================== 管理者 Firebase 資料庫設定與完全清空 ====================
+    // ==================== 8. Firebase 設定解析、學生分享網址與完全清空 ====================
     function parseFirebaseConfigInput(rawText) {
       const text = String(rawText || "").trim();
       if (!text) return null;
 
-      const withoutComments = text
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/(^|\s)\/\/.*$/gm, "$1");
-
-      const firstBrace = withoutComments.indexOf("{");
-      const lastBrace = withoutComments.lastIndexOf("}");
-      if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-        return null;
-      }
-
-      const objStr = withoutComments.slice(firstBrace, lastBrace + 1);
       try {
-        const direct = JSON.parse(objStr);
-        if (direct && direct.apiKey && direct.projectId) return direct;
+        const direct = JSON.parse(text);
+        if (direct && typeof direct === "object" && direct.apiKey && direct.projectId) {
+          return direct;
+        }
       } catch (e) {}
 
-      const normalized = objStr
-        .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, inner) => {
-          const escaped = inner.replace(/"/g, '\\"');
-          return `"${escaped}"`;
-        })
-        .replace(/([{,]\s*)([a-zA-Z0-9_$]+)\s*:/g, '$1"$2":')
+      const firstBrace = text.indexOf("{");
+      const lastBrace = text.lastIndexOf("}");
+      if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
+
+      let objLiteral = text.slice(firstBrace, lastBrace + 1);
+      objLiteral = objLiteral
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "")
+        .replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":')
         .replace(/,\s*([}\]])/g, "$1");
 
       try {
-        const parsed = JSON.parse(normalized);
+        const parsed = JSON.parse(objLiteral);
         if (parsed && typeof parsed === "object" && parsed.apiKey && parsed.projectId) {
           return parsed;
         }
@@ -4497,31 +4533,114 @@
       return null;
     }
 
+    function encodeFirebaseConfigForUrl(cfg) {
+      const compact = {};
+      const allowedKeys = [
+        "apiKey",
+        "authDomain",
+        "databaseURL",
+        "projectId",
+        "storageBucket",
+        "messagingSenderId",
+        "appId",
+        "measurementId"
+      ];
+      allowedKeys.forEach((k) => {
+        if (cfg[k]) compact[k] = cfg[k];
+      });
+      const jsonStr = JSON.stringify(compact);
+      const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
+      return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function decodeFirebaseConfigFromUrl(encoded) {
+      try {
+        if (!encoded) return null;
+        let b64 = String(encoded).trim().replace(/-/g, "+").replace(/_/g, "/");
+        while (b64.length % 4 !== 0) b64 += "=";
+        const jsonStr = decodeURIComponent(escape(atob(b64)));
+        return parseFirebaseConfigInput(jsonStr);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    window.adminCopyFirebaseShareLink = function () {
+      if (!isAdminAuthenticated) return;
+      SoundFX.click();
+
+      const textarea = document.getElementById("admin-firebase-config-input");
+      let cfgObj = parseFirebaseConfigInput(textarea ? textarea.value : "");
+      if (!cfgObj) {
+        cfgObj = parseFirebaseConfigInput(safeGetStorage(STORAGE_CUSTOM_FB_CONFIG_KEY) || "");
+      }
+      if (!cfgObj && typeof __firebase_config !== "undefined" && __firebase_config) {
+        cfgObj =
+          typeof __firebase_config === "string"
+            ? parseFirebaseConfigInput(__firebase_config)
+            : __firebase_config;
+      }
+
+      if (!cfgObj || !cfgObj.apiKey || !cfgObj.projectId) {
+        SoundFX.wrong();
+        customFbStatusMessage = "⚠️ 尚未設定有效的 Firebase 金鑰！請先在上方貼上並儲存 firebaseConfig 後再複製分享網址。";
+        adminRefreshUI();
+        showToast("請先設定有效的 Firebase 金鑰！", "⚠️");
+        if (textarea) textarea.focus();
+        return;
+      }
+
+      const encodedKey = encodeFirebaseConfigForUrl(cfgObj);
+      const targetRoom = adminSelectedRoomCode || DEFAULT_ROOM_CODE;
+      const url = new URL(window.location.href);
+      url.searchParams.set("room", targetRoom);
+      url.searchParams.set("fb", encodedKey);
+      const shareUrl = url.toString();
+
+      const helperTa = document.createElement("textarea");
+      helperTa.value = shareUrl;
+      document.body.appendChild(helperTa);
+      helperTa.select();
+      try {
+        document.execCommand("copy");
+        SoundFX.correct();
+        const roomLabel = getRoomDisplayName(targetRoom);
+        customFbStatusMessage = `✅ 已複製含 Firebase 金鑰與「${roomLabel}」的學生分享網址！學生開啟連結即自動連線同步。`;
+        adminRefreshUI();
+        showToast(`已複製含金鑰學生分享網址（${roomLabel}）`, "🔗");
+      } catch (e) {
+        SoundFX.wrong();
+        showToast("複製失敗，請重試", "⚠️");
+      }
+      document.body.removeChild(helperTa);
+    };
+
     window.adminSaveFirebaseConfig = async function () {
       if (!isAdminAuthenticated) return;
       SoundFX.click();
-      const input = document.getElementById("admin-firebase-config-input");
-      const raw = input ? input.value : "";
+      const textarea = document.getElementById("admin-firebase-config-input");
+      const raw = textarea ? textarea.value : "";
       const parsed = parseFirebaseConfigInput(raw);
 
       if (!parsed) {
         SoundFX.wrong();
-        customFbStatusMessage = "❌ 無法解析 firebaseConfig，請確認內容包含完整的 { apiKey, projectId, ... } 物件！";
+        customFbStatusMessage = "❌ 無法解析 firebaseConfig，請確認貼上的設定物件包含 apiKey 與 projectId。";
         adminRefreshUI();
         return;
       }
 
-      customFbStatusMessage = "⏳ 正在連線至 Firebase 雲端資料庫，請稍候...";
+      safeSetStorage(STORAGE_CUSTOM_FB_CONFIG_KEY, JSON.stringify(parsed));
+      customFbStatusMessage = "⏳ 正在連線至 Firebase 雲端資料庫...";
       adminRefreshUI();
 
       const ok = await connectWithFirebaseConfig(parsed, true);
       if (ok) {
-        safeSetStorage(STORAGE_CUSTOM_FB_CONFIG_KEY, JSON.stringify(parsed));
         SoundFX.correct();
-        customFbStatusMessage = `✅ 已成功連線至 Firebase 專案「${parsed.projectId}」並啟動即時同步！`;
-        showToast(`已連線至 Firebase (${parsed.projectId})`, "🟢");
+        customFbStatusMessage = `✅ 已成功連線至 Firebase 專案（${parsed.projectId}），跨裝置即時同步已啟動！`;
+        showToast("Firebase 雲端資料庫連線成功！", "🟢");
       } else {
         SoundFX.wrong();
+        customFbStatusMessage = "❌ Firebase 連線或匿名登入失敗，請檢查金鑰與 Firebase Authentication 匿名登入設定。";
       }
       adminRefreshUI();
     };
@@ -4529,26 +4648,19 @@
     window.adminDisconnectFirebase = function () {
       if (!isAdminAuthenticated) return;
       SoundFX.click();
+      cleanupCloudListeners();
       safeRemoveStorage(STORAGE_CUSTOM_FB_CONFIG_KEY);
-      if (unsubscribeRooms) { unsubscribeRooms(); unsubscribeRooms = null; }
-      if (unsubscribeSoloScores) { unsubscribeSoloScores(); unsubscribeSoloScores = null; }
-      if (unsubscribeKahootScores) { unsubscribeKahootScores(); unsubscribeKahootScores = null; }
-      if (unsubscribeKahoot) { unsubscribeKahoot(); unsubscribeKahoot = null; }
-
+      isCloudConnected = false;
       db = null;
-      connectedProjectId = "";
       cloudRoomsMap = {};
-      cloudSoloProfilesMap = {};
-      cloudKahootProfilesMap = {};
+      cloudSoloScoresMap = {};
+      cloudKahootScoresMap = {};
       updateCloudStatusBadge(false, "單機模式");
-
-      const input = document.getElementById("admin-firebase-config-input");
-      if (input) input.value = "";
-      customFbStatusMessage = "🟡 已清除自訂 Firebase 設定並切回本機單機模式。";
+      customFbStatusMessage = "🟡 已切回本機單機模式。";
       updateIdentityAndRoomUI();
       renderAllLeaderboards();
       adminRefreshUI();
-      showToast("已切回本機單機模式", "🟡");
+      showToast("已切回單機模式", "🟡");
     };
 
     window.adminRequestWipeAllDatabase = function () {
@@ -4558,6 +4670,7 @@
     };
 
     window.adminCancelWipeAllDatabase = function () {
+      SoundFX.click();
       document.getElementById("admin-wipe-db-confirm").classList.add("hidden");
     };
 
@@ -4566,27 +4679,14 @@
       SoundFX.click();
       document.getElementById("admin-wipe-db-confirm").classList.add("hidden");
 
-      customFbStatusMessage = "⏳ 正在清空資料庫所有內容，請稍候...";
-      adminRefreshUI();
-
       if (isCloudConnected && db) {
-        const targetCollections = [
-          COLLECTION_ROOMS,
-          COLLECTION_SOLO_SCORES,
-          COLLECTION_KAHOOT_SCORES,
-          COLLECTION_KAHOOT
-        ];
-        for (const colName of targetCollections) {
+        const colNames = [COLLECTION_ROOMS, COLLECTION_SOLO_SCORES, COLLECTION_KAHOOT_SCORES, COLLECTION_KAHOOT];
+        for (const colName of colNames) {
           try {
-            const colRef = collection(db, "artifacts", activeAppId, "public", "data", colName);
-            const snap = await getDocs(colRef);
-            const deleteTasks = [];
-            snap.forEach((docSnap) => {
-              deleteTasks.push(
-                deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", colName, docSnap.id))
-              );
-            });
-            await Promise.all(deleteTasks);
+            const snap = await getDocs(collection(db, "artifacts", activeAppId, "public", "data", colName));
+            for (const docSnap of snap.docs) {
+              await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", colName, docSnap.id));
+            }
           } catch (e) {}
         }
       }
@@ -4599,127 +4699,111 @@
         }
       };
       cloudRoomsMap = {};
+      localSoloScoresMap = {};
+      cloudSoloScoresMap = {};
+      localKahootScoresMap = {};
+      cloudKahootScoresMap = {};
+
       saveLocalRoomsMap();
-
-      localSoloProfilesMap = {};
-      cloudSoloProfilesMap = {};
-      saveLocalProfilesMap();
-
-      localKahootProfilesMap = {};
-      cloudKahootProfilesMap = {};
-      saveLocalKahootProfilesMap();
+      saveLocalSoloScoresMap();
+      saveLocalKahootScoresMap();
 
       currentRoomCode = DEFAULT_ROOM_CODE;
       adminSelectedRoomCode = DEFAULT_ROOM_CODE;
       safeSetStorage(STORAGE_ROOM_KEY, DEFAULT_ROOM_CODE);
 
-      if (kahootState.session) {
-        kahootState.session = createEmptyKahootSession(DEFAULT_ROOM_CODE);
+      if (kahootSession) {
+        kahootSession = createEmptyKahootSession(DEFAULT_ROOM_CODE);
+        renderKahootUI();
       }
 
       updateIdentityAndRoomUI();
       renderAllLeaderboards();
-      SoundFX.correct();
-      customFbStatusMessage = "✅ 已完全清空資料庫所有房間、名單與成績紀錄！";
       adminRefreshUI();
-      showToast("已完全清空資料庫所有內容！", "☢️");
+      SoundFX.correct();
+      showToast("已完全清空雲端與本機資料庫的所有內容！", "☢️");
     };
 
     function adminRefreshUI() {
-      if (!isAdminAuthenticated) return;
       const rooms = getMergedRoomsMap();
-      if (!rooms[adminSelectedRoomCode]) adminSelectedRoomCode = DEFAULT_ROOM_CODE;
+      const roomCodes = Object.keys(rooms);
 
-      // 更新管理者後台 Firebase 連線狀態徽章與訊息
-      const fbBadge = document.getElementById("admin-fb-status-badge");
-      const fbMsg = document.getElementById("admin-fb-message");
-      if (fbBadge) {
-        if (isCloudConnected) {
-          fbBadge.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 border border-emerald-400/45 text-emerald-300";
-          fbBadge.textContent = `🟢 雲端已連線 (${connectedProjectId || "Firebase"})`;
-        } else {
-          fbBadge.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 border border-amber-400/40 text-amber-300";
-          fbBadge.textContent = "🟡 目前為單機模式";
-        }
-      }
-      if (fbMsg) {
-        if (customFbStatusMessage) {
-          fbMsg.classList.remove("hidden");
-          fbMsg.textContent = customFbStatusMessage;
-        } else {
-          fbMsg.classList.add("hidden");
-        }
-      }
-
-      // 渲染房間清單
       const roomsListEl = document.getElementById("admin-rooms-list");
       if (roomsListEl) {
-        roomsListEl.innerHTML = Object.values(rooms)
-          .map((r) => {
-            const isSel = r.code === adminSelectedRoomCode;
-            const safeCode = escapeHtml(r.code);
-            const delBtn = r.code !== DEFAULT_ROOM_CODE
-              ? `<button type="button" onclick="adminRequestDeleteRoom('${safeCode}', event)" class="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 font-black text-xs">🗑️</button>`
-              : '<span class="text-[10px] text-slate-500 px-1.5">預設</span>';
+        roomsListEl.innerHTML = roomCodes
+          .map((code) => {
+            const r = rooms[code];
+            const isSelected = code === adminSelectedRoomCode;
+            const canDelete = code !== DEFAULT_ROOM_CODE;
             return `
-              <div onclick="adminSelectRoom('${safeCode}')" class="p-2.5 rounded-xl border cursor-pointer flex items-center justify-between gap-2 ${isSel ? "bg-cyan-500/15 border-cyan-400 text-white" : "bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700"}">
+              <div onclick="adminSelectRoom('${escapeHtml(code)}')" class="p-2.5 rounded-xl border cursor-pointer flex items-center justify-between gap-2 transition ${
+                isSelected
+                  ? "bg-cyan-500/20 border-cyan-400 text-white"
+                  : "bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-300"
+              }">
                 <div class="min-w-0">
                   <div class="text-xs font-black truncate">${escapeHtml(r.name)}</div>
-                  <div class="text-[11px] font-mono-tech text-cyan-300">連線碼：${safeCode}（${(r.users || []).length} 人）</div>
+                  <div class="text-[11px] font-mono-tech text-cyan-300">連線碼：${escapeHtml(code)}・名單 ${(r.users || []).length} 人</div>
                 </div>
-                ${delBtn}
+                ${
+                  canDelete
+                    ? `<button type="button" onclick="adminRequestDeleteRoom('${escapeHtml(code)}', event)" class="px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/40 text-rose-300 text-xs font-black shrink-0" title="刪除此房間">🗑️</button>`
+                    : `<span class="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0">預設大廳</span>`
+                }
               </div>
             `;
           })
           .join("");
       }
 
-      // 渲染預建名單
-      const selectedRoom = rooms[adminSelectedRoomCode] || { name: DEFAULT_ROOM_NAME, users: [] };
+      const selectedRoom = rooms[adminSelectedRoomCode] || rooms[DEFAULT_ROOM_CODE];
       const titleEl = document.getElementById("admin-selected-room-title");
-      if (titleEl) titleEl.textContent = selectedRoom.name;
+      if (titleEl && selectedRoom) {
+        titleEl.textContent = `${selectedRoom.name} (${selectedRoom.code})`;
+      }
 
       const usersListEl = document.getElementById("admin-room-users-list");
-      if (usersListEl) {
+      if (usersListEl && selectedRoom) {
         const users = selectedRoom.users || [];
         if (users.length === 0) {
-          usersListEl.innerHTML = '<span class="text-xs text-slate-500">尚無預建名單</span>';
+          usersListEl.innerHTML = `<span class="text-xs text-slate-500">此房間目前尚無預建學生名單。</span>`;
         } else {
           usersListEl.innerHTML = users
-            .map((u) => {
-              const safeU = escapeHtml(u);
-              return `
-                <span class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                  <span>${safeU}</span>
-                  <button type="button" onclick="adminRemoveUserFromRoom('${safeU.replace(/'/g, "\\'")}')" class="text-rose-400 hover:text-rose-300 font-black">✕</button>
-                </span>
-              `;
-            })
+            .map(
+              (u) => `
+              <span class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                <span>${escapeHtml(u)}</span>
+                <button type="button" onclick="adminRemoveUserFromRoom('${escapeHtml(u)}')" class="text-rose-400 hover:text-rose-300 font-black">✕</button>
+              </span>
+            `
+            )
             .join("");
         }
       }
 
-      // 渲染成績監控表格
       const tbody = document.getElementById("admin-scores-tbody");
       if (tbody) {
-        const entries = getSortedLeaderboardEntries(adminScoreTab, "room", adminSelectedRoomCode);
-        if (entries.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-slate-500">此房間尚無成績紀錄</td></tr>';
+        const profiles = getMergedProfilesList(adminScoreTab).sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0));
+        if (profiles.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="6" class="py-4 text-center text-slate-500">尚無成績紀錄</td></tr>`;
         } else {
-          tbody.innerHTML = entries
-            .map((item, idx) => {
-              const statText = adminScoreTab === "kahoot"
-                ? `${item.gamesPlayed || 1} 場 / 冠軍 ${item.wins || 0} 次`
-                : `${item.gamesPlayed || 1} 局 / ${item.bestAccuracy || 0}%`;
+          tbody.innerHTML = profiles
+            .map((p, idx) => {
+              const rCode = p.roomCode || DEFAULT_ROOM_CODE;
+              const docKey = `${rCode}__${p.username}`;
+              const statText =
+                adminScoreTab === "kahoot"
+                  ? `${p.gamesPlayed || 1} 場 / 冠軍 ${p.wins || 0} 次`
+                  : `${p.gamesPlayed || 1} 局 / ${p.bestAccuracy || 0}%`;
               return `
                 <tr>
-                  <td class="py-2 px-2 font-mono-tech font-bold text-slate-400">#${idx + 1}</td>
-                  <td class="py-2 px-2 font-black text-white">${escapeHtml(item.username)}</td>
-                  <td class="py-2 px-2 text-slate-400">${escapeHtml(getRoomDisplayName(item.roomCode || DEFAULT_ROOM_CODE))}</td>
-                  <td class="py-2 px-2 font-mono-tech font-black text-cyan-300">${item.bestScore || 0}</td>
-                  <td class="py-2 px-2 text-slate-300">${statText}</td>
+                  <td class="py-2 px-2 font-mono-tech font-bold text-amber-300">#${idx + 1}</td>
+                  <td class="py-2 px-2 font-bold text-white">${escapeHtml(p.username)}</td>
+                  <td class="py-2 px-2 text-slate-300">${escapeHtml(getRoomDisplayName(rCode))}</td>
+                  <td class="py-2 px-2 font-mono-tech font-black text-cyan-300">${p.bestScore || 0}</td>
+                  <td class="py-2 px-2 text-slate-400">${statText}</td>
                   <td class="py-2 px-2 text-right">
-                    <button type="button" onclick="adminDeleteScoreRecord('${escapeHtml(item.id)}')" class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold">刪除</button>
+                    <button type="button" onclick="adminDeleteScoreRecord('${escapeHtml(docKey)}')" class="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 hover:bg-rose-500/40 font-bold">刪除</button>
                   </td>
                 </tr>
               `;
@@ -4727,30 +4811,112 @@
             .join("");
         }
       }
+
+      const fbBadge = document.getElementById("admin-fb-status-badge");
+      if (fbBadge) {
+        if (isCloudConnected) {
+          fbBadge.textContent = "🟢 雲端已連線同步中";
+          fbBadge.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/15 border border-emerald-400/40 text-emerald-300";
+        } else {
+          fbBadge.textContent = "🟡 目前為單機模式";
+          fbBadge.className = "px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/15 border border-amber-400/40 text-amber-300";
+        }
+      }
+
+      const fbMsgEl = document.getElementById("admin-fb-message");
+      if (fbMsgEl) {
+        if (customFbStatusMessage) {
+          fbMsgEl.textContent = customFbStatusMessage;
+          fbMsgEl.classList.remove("hidden");
+        } else {
+          fbMsgEl.classList.add("hidden");
+        }
+      }
     }
 
-    // ==================== Firebase 雲端即時同步 ====================
-    async function syncRoomToCloud(roomObj) {
-      if (!isCloudConnected || !db || !roomObj || !roomObj.code) return;
+    // ==================== 9. Firebase 雲端連線與即時監聽 ====================
+    function updateCloudStatusBadge(connected, labelText) {
+      const dot = document.getElementById("cloud-status-dot");
+      const label = document.getElementById("cloud-status-label");
+      if (dot) {
+        dot.className = connected
+          ? "w-2 h-2 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400"
+          : "w-2 h-2 rounded-full bg-amber-400";
+      }
+      if (label) {
+        label.textContent = labelText || (connected ? "雲端已連線" : "單機模式");
+      }
+    }
+
+    function cleanupCloudListeners() {
+      if (unsubscribeRooms) {
+        unsubscribeRooms();
+        unsubscribeRooms = null;
+      }
+      if (unsubscribeSoloScores) {
+        unsubscribeSoloScores();
+        unsubscribeSoloScores = null;
+      }
+      if (unsubscribeKahootScores) {
+        unsubscribeKahootScores();
+        unsubscribeKahootScores = null;
+      }
+      if (unsubscribeKahootSession) {
+        unsubscribeKahootSession();
+        unsubscribeKahootSession = null;
+      }
+    }
+
+    function subscribeKahootRoomSession(roomCode) {
+      if (unsubscribeKahootSession) {
+        unsubscribeKahootSession();
+        unsubscribeKahootSession = null;
+      }
+      if (!isCloudConnected || !db) return;
       try {
-        await setDoc(
-          doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, roomObj.code),
-          roomObj
-        );
+        const sessRef = doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT, roomCode);
+        unsubscribeKahootSession = onSnapshot(sessRef, (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (!data) return;
+          kahootSession = data;
+          renderKahootUI();
+        });
       } catch (e) {}
     }
 
-    function attachCloudListeners() {
+    function startCloudRealtimeSync() {
+      cleanupCloudListeners();
       if (!db) return;
 
       try {
         const roomsCol = collection(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS);
-        unsubscribeRooms = onSnapshot(roomsCol, (snap) => {
+        unsubscribeRooms = onSnapshot(roomsCol, async (snap) => {
           const nextMap = {};
+          const invalidIds = [];
           snap.forEach((docSnap) => {
-            nextMap[docSnap.id] = docSnap.data();
+            const data = docSnap.data() || {};
+            const cleanCode = String(data.code || docSnap.id || "").trim();
+            const cleanName = String(data.name || "").trim();
+            if (!cleanCode || !cleanName) {
+              invalidIds.push(docSnap.id);
+              return;
+            }
+            nextMap[cleanCode] = {
+              ...data,
+              code: cleanCode,
+              name: cleanName,
+              users: Array.isArray(data.users) ? data.users : []
+            };
           });
           cloudRoomsMap = nextMap;
+          if (invalidIds.length > 0 && db) {
+            for (const badId of invalidIds) {
+              try {
+                await deleteDoc(doc(db, "artifacts", activeAppId, "public", "data", COLLECTION_ROOMS, badId));
+              } catch (e) {}
+            }
+          }
           updateIdentityAndRoomUI();
           if (isAdminAuthenticated) adminRefreshUI();
         });
@@ -4759,86 +4925,82 @@
       try {
         const soloCol = collection(db, "artifacts", activeAppId, "public", "data", COLLECTION_SOLO_SCORES);
         unsubscribeSoloScores = onSnapshot(soloCol, (snap) => {
-          const nextMap = {};
+          const nextSolo = {};
           snap.forEach((docSnap) => {
-            nextMap[docSnap.id] = docSnap.data();
+            nextSolo[docSnap.id] = docSnap.data();
           });
-          cloudSoloProfilesMap = nextMap;
+          cloudSoloScoresMap = nextSolo;
           renderAllLeaderboards();
           if (isAdminAuthenticated) adminRefreshUI();
         });
       } catch (e) {}
 
       try {
-        const kahootScoresCol = collection(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES);
-        unsubscribeKahootScores = onSnapshot(kahootScoresCol, (snap) => {
-          const nextMap = {};
+        const kahootCol = collection(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT_SCORES);
+        unsubscribeKahootScores = onSnapshot(kahootCol, (snap) => {
+          const nextKahoot = {};
           snap.forEach((docSnap) => {
-            nextMap[docSnap.id] = docSnap.data();
+            nextKahoot[docSnap.id] = docSnap.data();
           });
-          cloudKahootProfilesMap = nextMap;
+          cloudKahootScoresMap = nextKahoot;
           renderAllLeaderboards();
           if (isAdminAuthenticated) adminRefreshUI();
         });
       } catch (e) {}
 
-      try {
-        const kahootCol = collection(db, "artifacts", activeAppId, "public", "data", COLLECTION_KAHOOT);
-        unsubscribeKahoot = onSnapshot(kahootCol, (snap) => {
-          snap.forEach((docSnap) => {
-            if (docSnap.id === currentRoomCode) {
-              kahootState.session = docSnap.data();
-              renderKahootUI();
-            }
-          });
-        });
-      } catch (e) {}
+      const kahootScreen = document.getElementById("screen-kahoot");
+      if (kahootScreen && !kahootScreen.classList.contains("hidden")) {
+        subscribeKahootRoomSession(currentRoomCode);
+      }
     }
 
-    async function connectWithFirebaseConfig(firebaseConfig, isCustomAdminConfig = false) {
+    async function connectWithFirebaseConfig(firebaseConfig, isCustom) {
       try {
-        if (!firebaseConfig || !firebaseConfig.apiKey || !firebaseConfig.projectId) {
-          updateCloudStatusBadge(false, "單機模式");
-          return false;
-        }
+        cleanupCloudListeners();
+        const appName = isCustom ? `custom_${firebaseConfig.projectId}_${Date.now()}` : `default_${Date.now()}`;
+        fbApp = initializeApp(firebaseConfig, appName);
+        const auth = getAuth(fbApp);
+        db = getFirestore(fbApp);
 
-        if (unsubscribeRooms) { unsubscribeRooms(); unsubscribeRooms = null; }
-        if (unsubscribeSoloScores) { unsubscribeSoloScores(); unsubscribeSoloScores = null; }
-        if (unsubscribeKahootScores) { unsubscribeKahootScores(); unsubscribeKahootScores = null; }
-        if (unsubscribeKahoot) { unsubscribeKahoot(); unsubscribeKahoot = null; }
-
-        activeAppId =
-          typeof __app_id !== "undefined" && __app_id ? String(__app_id) : "default-app-id";
-
-        const appName = isCustomAdminConfig ? "ym_custom_" + Date.now() : "ym_default_" + Date.now();
-        const app = initializeApp(firebaseConfig, appName);
-        const auth = getAuth(app);
-        db = getFirestore(app);
-
-        if (!isCustomAdminConfig && typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
+        if (!isCustom && typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
           await signInWithCustomToken(auth, __initial_auth_token);
         } else {
           await signInAnonymously(auth);
         }
 
-        connectedProjectId = String(firebaseConfig.projectId || "");
+        isCloudConnected = true;
         updateCloudStatusBadge(true, "雲端已連線");
-        attachCloudListeners();
+        startCloudRealtimeSync();
         return true;
       } catch (err) {
+        isCloudConnected = false;
         db = null;
-        connectedProjectId = "";
         updateCloudStatusBadge(false, "單機模式");
-        if (isCustomAdminConfig) {
-          const errCode = err && err.code ? ` (${err.code})` : "";
-          customFbStatusMessage = `❌ Firebase 連線失敗${errCode}：請確認已於 Firebase Authentication 啟用「匿名登入 (Anonymous)」且 Firestore 權限規則已發佈。`;
-        }
         return false;
       }
     }
 
     async function initFirebaseAutoConnection() {
       try {
+        const params = new URLSearchParams(window.location.search);
+        const urlFbParam = params.get("fb");
+        if (urlFbParam) {
+          const decodedFromUrl = decodeFirebaseConfigFromUrl(urlFbParam);
+          if (decodedFromUrl) {
+            safeSetStorage(STORAGE_CUSTOM_FB_CONFIG_KEY, JSON.stringify(decodedFromUrl));
+            try {
+              const cleanUrl = new URL(window.location.href);
+              cleanUrl.searchParams.delete("fb");
+              window.history.replaceState({}, "", cleanUrl.toString());
+            } catch (e) {}
+            const ok = await connectWithFirebaseConfig(decodedFromUrl, true);
+            if (ok) {
+              showToast("已透過分享連結自動連線雲端資料庫！", "🟢");
+              return;
+            }
+          }
+        }
+
         const savedCustomRaw = safeGetStorage(STORAGE_CUSTOM_FB_CONFIG_KEY);
         if (savedCustomRaw) {
           const parsedCustom = parseFirebaseConfigInput(savedCustomRaw);
